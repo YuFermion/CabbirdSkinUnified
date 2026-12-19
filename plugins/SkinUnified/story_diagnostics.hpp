@@ -1,5 +1,6 @@
 #pragma once
 
+#include "companion_rig_guard.hpp"
 #include "hero_skin_registry.hpp"
 #include "il2cpp_runtime.hpp"
 
@@ -1221,6 +1222,7 @@ inline void DumpHierarchyComponents(rt::Runtime& r, const std::vector<rt::Object
 
 // Runs strictly on the Game thread inside a valid with_runtime_v2 scope.
 inline std::string BuildStoryDiagnosticsReport(rt::Runtime& r, const HeroSkinRegistry& registry,
+                                               const CompanionRigGuard* rigGuard,
                                                std::string_view version) noexcept {
     using namespace diag_detail;
     std::ostringstream out;
@@ -1288,6 +1290,11 @@ inline std::string BuildStoryDiagnosticsReport(rt::Runtime& r, const HeroSkinReg
 
         // [HeroSkinRegistry] & [HookTrace]
         out << registry.FormatRegistryDiagnostics();
+
+        // [CompanionRigGuard]
+        if (rigGuard) {
+            rigGuard->AppendDiagnostics(out);
+        }
 
         // [ResStream]
         if (IsAlive(r, storySection)) {
@@ -1689,183 +1696,6 @@ inline std::string BuildStoryDiagnosticsReport(rt::Runtime& r, const HeroSkinReg
         out << "\n[Diagnostics interrupted by exception]\n";
     }
     return out.str();
-}
-
-struct LiveExperimentState {
-    bool prevEnableMc2{};
-    bool prevBoostWeight{};
-    bool prevForceLod0{};
-};
-
-// Live runtime experiments for swapped companion skins during story cutscenes (Game thread only).
-inline void ApplyLiveDiagExperiments(rt::Runtime& r, const HeroSkinRegistry& registry, bool enableMc2,
-                                     bool boostWeight, bool forceLod0, LiveExperimentState& st) noexcept {
-    using namespace diag_detail;
-    try {
-        const bool anyActive = enableMc2 || boostWeight || forceLod0;
-        const bool anyTurningOff =
-            (!enableMc2 && st.prevEnableMc2) || (!boostWeight && st.prevBoostWeight) || (!forceLod0 && st.prevForceLod0);
-        if (!anyActive && !anyTurningOff) return;
-
-        const auto stems = registry.ActiveSkinStems();
-        if (stems.empty()) {
-            st = {enableMc2, boostWeight, forceLod0};
-            return;
-        }
-
-        rt::Object* storyMgr{};
-        if (const auto* m = r.TryMethod(kWorld, "get_StoryMgr", kStoryMgr, {}, true)) storyMgr = r.Invoke(m);
-        if (!storyMgr) {
-            st = {enableMc2, boostWeight, forceLod0};
-            return;
-        }
-        rt::Object* storyRoot{};
-        if (const auto* m = r.TryMethod(kStoryMgr, "get_StoryRoot", kUnityGameObject)) {
-            storyRoot = r.Invoke(m, storyMgr);
-        }
-        rt::Object* bplusTimeline{};
-        if (const auto* m = r.TryMethod(kStoryMgr, "get_Section", kStorySection)) {
-            if (auto* sec = r.Invoke(m, storyMgr); IsAlive(r, sec)) {
-                if (auto* f = r.TryField(kStorySection, "m_BPlusTimeline", kUnityGameObject)) {
-                    bplusTimeline = r.Read<rt::Object*>(sec, f);
-                }
-            }
-        }
-
-        std::unordered_set<std::int32_t> seenActors;
-        std::vector<rt::Object*> actors;
-        auto gather = [&](rt::Object* rootGo) {
-            for (auto* a : GetCompsInChildren(r, rootGo, kCharActor, 128u)) {
-                const auto id = InstId(r, a);
-                if (id != 0 && seenActors.insert(id).second) actors.push_back(a);
-            }
-        };
-        gather(storyRoot);
-        gather(bplusTimeline);
-
-        const auto lod0Val = r.TryEnum(kLodLv, "lod0");
-        const auto lodExtraVal = r.TryEnum(kLodLv, "extra");
-
-        for (auto* actor : actors) {
-            try {
-                if (auto* fMain = r.TryField(kCharActor, "isMainPlayer", "System.Boolean")) {
-                    if (r.Read<bool>(actor, fMain)) continue;
-                }
-                rt::Object* entityGo{};
-                if (auto* fEnt = r.TryField(kStoryActor, "m_entityGo", kUnityGameObject)) {
-                    entityGo = r.Read<rt::Object*>(actor, fEnt);
-                }
-                if (!IsAlive(r, entityGo) || !MatchesAnySkinStem(ObjName(r, entityGo), stems)) continue;
-
-                rt::Object* bio{};
-                if (const auto* getAv = r.TryMethod(kCharActor, "get_avatar", kStoryAvatar)) {
-                    if (auto* stAv = r.Invoke(getAv, actor)) {
-                        if (const auto* mBio = r.TryMethod(kStoryAvatar, "get_biologyAvatar", kBiologyAvatar)) {
-                            bio = r.Invoke(mBio, stAv);
-                        }
-                    }
-                }
-                if (!IsAlive(r, bio)) {
-                    auto bios = GetCompsInChildren(r, entityGo, kBiologyAvatar, 4u);
-                    if (!bios.empty()) bio = bios.front();
-                }
-                if (!IsAlive(r, bio)) continue;
-
-                // Experiment 1: Enable/Disable MagicaCloth2
-                const auto* mGetMc = r.TryMethod(kBiologyAvatar, "get_magicaClothActive", "System.Boolean");
-                const auto* mSetMc = r.TryMethod(kBiologyAvatar, "set_magicaClothActive", "System.Void", {"System.Boolean"});
-                if (mGetMc && mSetMc) {
-                    const bool curMc = r.Value<bool>(r.Invoke(mGetMc, bio));
-                    if (enableMc2 && !curMc) {
-                        bool on = true;
-                        r.Invoke(mSetMc, bio, {&on});
-                    } else if (!enableMc2 && st.prevEnableMc2 && curMc) {
-                        bool off = false;
-                        r.Invoke(mSetMc, bio, {&off});
-                    }
-                }
-
-                // Experiment 2: Boost MagicaCloth2 blendWeight to 1.0 (override 0.2)
-                if (enableMc2 && (boostWeight || (!boostWeight && st.prevBoostWeight))) {
-                    const float targetW = boostWeight ? 1.0f : 0.2f;
-                    if (auto* fData = r.TryField(kBiologyAvatar, "data", "@ref")) {
-                        if (auto* dataObj = r.Read<rt::Object*>(bio, fData)) {
-                            if (auto* fMc2 = r.TryField(r.ClassOf(dataObj), "magicaCloth2", "@ref")) {
-                                if (auto* mc2 = r.Read<rt::Object*>(dataObj, fMc2)) {
-                                    auto* mCls = r.ClassOf(mc2);
-                                    bool changedAny = false;
-                                    if (auto* fCm = r.TryField(mCls, "clothMap", "@ref")) {
-                                        for (auto* md : HashListItems(r, r.Read<rt::Object*>(mc2, fCm), 64u)) {
-                                            if (!md) continue;
-                                            if (auto* fDw = r.TryField(kMc2Data, "defBlendWeight", "System.Single")) {
-                                                const float curDw = r.Read<float>(md, fDw);
-                                                if (std::fabs(curDw - targetW) > 0.01f) {
-                                                    r.Set<float>(md, fDw, targetW);
-                                                    changedAny = true;
-                                                }
-                                            }
-                                            if (auto* fComp = r.TryField(kMc2Data, "component", kMagicaCloth2)) {
-                                                if (auto* comp = r.Read<rt::Object*>(md, fComp); IsAlive(r, comp)) {
-                                                    if (const auto* mSer = r.TryMethod(kMagicaCloth2, "get_SerializeData", "@ref")) {
-                                                        if (auto* sd = r.Invoke(mSer, comp)) {
-                                                            if (auto* fBw = r.TryField(r.ClassOf(sd), "blendWeight", "System.Single")) {
-                                                                if (std::fabs(r.Read<float>(sd, fBw) - targetW) > 0.01f) {
-                                                                    r.Set<float>(sd, fBw, targetW);
-                                                                    changedAny = true;
-                                                                    if (const auto* mUpd = r.TryMethod(kMagicaCloth2, "SetParameterChange", "System.Void")) {
-                                                                        try { r.Invoke(mUpd, comp); } catch (...) {}
-                                                                    }
-                                                                }
-                                                            }
-                                                        }
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-                                    if (changedAny) {
-                                        if (const auto* mSetBw = r.TryMethod(mCls, "set_blendWeight", "System.Void", {"System.Single"})) {
-                                            float w1 = 1.0f;
-                                            r.Invoke(mSetBw, mc2, {&w1});
-                                        }
-                                        if (const auto* mApp = r.TryMethod(mCls, "ApplyWeights", "System.Void")) {
-                                            r.Invoke(mApp, mc2);
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-
-                // Experiment 3: Force LOD0 instead of Extra LOD
-                if (lod0Val && lodExtraVal && (forceLod0 || (!forceLod0 && st.prevForceLod0))) {
-                    const std::int32_t wantLod = forceLod0 ? *lod0Val : *lodExtraVal;
-                    std::int32_t curLod = -999;
-                    if (auto* fData = r.TryField(kBiologyAvatar, "data", "@ref")) {
-                        if (auto* dataObj = r.Read<rt::Object*>(bio, fData)) {
-                            if (auto* fLod = r.TryField(r.ClassOf(dataObj), "lod", "@ref")) {
-                                if (auto* lodObj = r.Read<rt::Object*>(dataObj, fLod)) {
-                                    if (auto* fTh = r.TryField(r.ClassOf(lodObj), "theoryLodLv", "@enum32")) {
-                                        curLod = r.Read<std::int32_t>(lodObj, fTh);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    if (curLod != wantLod) {
-                        if (const auto* mChg = r.TryMethod(kCharActor, "ChangeBiologyAvatarLod", "System.Void",
-                                                           {kLodLv, "System.Boolean"})) {
-                            std::int32_t lodArg = wantLod;
-                            bool lockArg = true;
-                            r.Invoke(mChg, actor, {&lodArg, &lockArg});
-                        }
-                    }
-                }
-            } catch (...) {}
-        }
-        st = {enableMc2, boostWeight, forceLod0};
-    } catch (...) {}
 }
 
 } // namespace skin_unified

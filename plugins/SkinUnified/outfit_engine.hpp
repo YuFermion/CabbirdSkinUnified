@@ -58,13 +58,16 @@ public:
     static constexpr const char* kMainPlayerResUnit = "Lens.Gameplay.Story.ResStream.MainPlayerResUnit";
     static constexpr const char* kDormMgr = "Lens.Gameplay.DormProcess.DormProcessManager";
     static constexpr const char* kDormCtrl = "Lens.Gameplay.DormProcess.DormProcessController";
+    static constexpr const char* kDormActor = "Lens.Gameplay.DormProcess.DormProcessActor";
     static constexpr const char* kDormCharActor = "Lens.Gameplay.DormProcess.DormProcessCharacterActor";
     static constexpr const char* kDormRuntimeHelper = "Lens.Gameplay.DormProcess.DormProcessRuntimeHelper";
     static constexpr const char* kDormResMgr = "Lens.Gameplay.DormProcess.DormProcessResManager";
     static constexpr const char* kNpcData = "Lens.Gameplay.Modules.BigWorld.NpcData";
+    static constexpr const char* kMc2ClothMgr = "MagicaCloth2.ClothManager";
     static constexpr const char* kUnityObject = "UnityEngine.Object";
     static constexpr const char* kUnityComponent = "UnityEngine.Component";
     static constexpr const char* kUnityGameObject = "UnityEngine.GameObject";
+    static constexpr const char* kUnityTransform = "UnityEngine.Transform";
     static constexpr const char* kUnityScene = "UnityEngine.SceneManagement.Scene";
     static constexpr const char* kUnityTime = "UnityEngine.Time";
 
@@ -77,6 +80,7 @@ public:
 
     [[nodiscard]] HeroSkinRegistry& HeroSkins() noexcept { return heroSkins_; }
     [[nodiscard]] const HeroSkinRegistry& HeroSkins() const noexcept { return heroSkins_; }
+    [[nodiscard]] rt::Cache& Cache() noexcept { return cache_; }
 
     void Tick(const CabbirdIl2CppApiV2& api, const Settings& settings, bool signalPending, bool forceReapply,
               bool hooksAttached, std::uint32_t heroHooksAttached, std::uint32_t heroHooksDesired,

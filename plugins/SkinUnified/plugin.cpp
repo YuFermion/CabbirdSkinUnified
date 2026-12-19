@@ -1,3 +1,4 @@
+#include "companion_rig_guard.hpp"
 #include "outfit_engine.hpp"
 #include "plugin_metadata.hpp"
 #include "settings.hpp"
@@ -111,7 +112,14 @@ struct Context {
     // Companion hero skin hook (World Quest Hero NPC / NpcDialog)
     MethodHookSlot npcDataModePathHook{};
 
+    // Companion rig rest-pose & MagicaCloth2 hooks
+    MethodHookSlot charActorSetCharHook{};
+    MethodHookSlot charResUnitMountedHook{};
+    MethodHookSlot dormSetCharHook{};
+    MethodHookSlot clothUpdateHook{};
+
     OutfitEngine engine;
+    CompanionRigGuard rigGuard;
 
     std::atomic<bool> running{};
     std::atomic<DWORD> gameThreadId{};
@@ -125,22 +133,16 @@ struct Context {
     std::atomic<bool> clipboardCopyPending{};
     std::atomic<std::uint32_t> lastDiagLineCount{};
     std::atomic<bool> lastDiagClipboardOk{};
-    // Game-thread-only auto-dump state (fires once per story after companion skin swaps settle)
-    std::int32_t autoDiagStoryId{};
-    std::uint32_t autoDiagDelayTicks{};
-
-    // Live diagnostic test toggles (session-only, not persisted)
-    std::atomic<int> expEnableMc2{0};
-    std::atomic<int> expBoostWeight{0};
-    std::atomic<int> expForceLod0{0};
-    LiveExperimentState expState{};
-    std::uint32_t expTickCounter{};
+    std::uint32_t rigFallbackTickCounter{};
 
     // Lock-free cached setting flags for ultra-fast detour guards
     std::atomic<bool> flagEnabled{true};
     std::atomic<bool> flagSyncHeroSkins{true};
     std::atomic<bool> flagIncludeDorm{true};
     std::atomic<bool> flagSyncWorldNpcs{true};
+    std::atomic<bool> flagFixCompanionPose{true};
+    std::atomic<bool> flagEnableCompanionCloth{true};
+    std::atomic<bool> flagFullCompanionCloth{true};
 
     std::mutex statusMutex;
     RuntimeSnapshot status{};
@@ -873,6 +875,215 @@ rt::Object* CABBIRD_CALL NpcDataGetModePathDetour(rt::Object* self, const Cabbir
 }
 
 // ============================================================================
+// Companion rig pose-isolation & MagicaCloth2 detours
+// ============================================================================
+
+struct RigCapturePayload {
+    Context* context{};
+    rt::Object* actor{};
+    rt::Object* argObj{};
+    const char* actorBaseType{};
+    const char* sourceTag{};
+    bool checkIsMainPlayer{};
+    bool argIsTransform{};
+    bool isDorm{};
+    bool didCapture{};
+    TrackedCompanionRig captured{};
+};
+
+CabbirdStatusV1 CABBIRD_CALL PreCaptureCompanionRig(void* raw, const CabbirdIl2CppApiV2* api) noexcept {
+    auto& p = *static_cast<RigCapturePayload*>(raw);
+    if (!api || !p.context || !p.argObj) return Ok();
+    try {
+        rt::Runtime r(*api, &p.context->engine.Cache());
+        if (p.checkIsMainPlayer && p.actor) {
+            if (auto* fMain = r.TryField(OutfitEngine::kCharActor, "isMainPlayer", "System.Boolean")) {
+                if (r.Read<bool>(p.actor, fMain)) return Ok();
+            }
+        }
+        rt::Object* sourceGo = p.argObj;
+        if (p.argIsTransform) {
+            const auto* mGo =
+                r.TryMethod(OutfitEngine::kUnityComponent, "get_gameObject", OutfitEngine::kUnityGameObject);
+            sourceGo = mGo ? r.Invoke(mGo, p.argObj) : nullptr;
+        }
+        if (sourceGo) {
+            p.didCapture = p.context->rigGuard.CapturePristineSnapshot(
+                r, p.context->engine.HeroSkins(), sourceGo, p.isDorm, p.sourceTag ? p.sourceTag : "SetCharacter",
+                p.captured);
+        }
+    } catch (...) {}
+    return Ok();
+}
+
+CabbirdStatusV1 CABBIRD_CALL PostCommitCompanionRig(void* raw, const CabbirdIl2CppApiV2* api) noexcept {
+    auto& p = *static_cast<RigCapturePayload*>(raw);
+    if (!api || !p.context || !p.didCapture) return Ok();
+    try {
+        rt::Runtime r(*api, &p.context->engine.Cache());
+        rt::Object* liveGo{};
+        if (p.actor && p.actorBaseType) {
+            if (auto* fEnt = r.TryField(p.actorBaseType, "m_entityGo", OutfitEngine::kUnityGameObject)) {
+                liveGo = r.Read<rt::Object*>(p.actor, fEnt);
+            }
+        }
+        if (!liveGo && p.argObj) {
+            if (p.argIsTransform) {
+                const auto* mGo =
+                    r.TryMethod(OutfitEngine::kUnityComponent, "get_gameObject", OutfitEngine::kUnityGameObject);
+                liveGo = mGo ? r.Invoke(mGo, p.argObj) : nullptr;
+            } else {
+                liveGo = p.argObj;
+            }
+        }
+        p.context->rigGuard.CommitCapturedRig(r, std::move(p.captured), liveGo, p.actor);
+    } catch (...) {}
+    return Ok();
+}
+
+using VoidObjArgFn = void(CABBIRD_CALL*)(rt::Object*, rt::Object*, const CabbirdMethodInfoV1*);
+using VoidObjBoolArgFn = void(CABBIRD_CALL*)(rt::Object*, rt::Object*, bool, const CabbirdMethodInfoV1*);
+using VoidNoArgFn = void(CABBIRD_CALL*)(rt::Object*, const CabbirdMethodInfoV1*);
+
+void CABBIRD_CALL CharActorSetCharacterDetour(rt::Object* self, rt::Object* entityGo,
+                                              const CabbirdMethodInfoV1* method) noexcept {
+    auto* c = g_active.load(std::memory_order_acquire);
+    if (!c) return;
+    const auto original = reinterpret_cast<VoidObjArgFn>(c->charActorSetCharHook.passthrough);
+    if (!original) return;
+
+    const MethodHookLease lease(c->methodHooks, c->charActorSetCharHook.info.handle);
+    if (!lease) {
+        original(self, entityGo, method);
+        return;
+    }
+
+    RigCapturePayload payload{};
+    if (entityGo && CanRunGameDetour(*c, c->charActorSetCharHook, method) &&
+        c->flagEnabled.load(std::memory_order_acquire) && c->flagSyncHeroSkins.load(std::memory_order_acquire) &&
+        c->engine.HeroSkins().HasActiveSkins() && c->methodHooks->with_runtime) {
+        payload.context = c;
+        payload.actor = self;
+        payload.argObj = entityGo;
+        payload.actorBaseType = OutfitEngine::kStoryActor;
+        payload.sourceTag = "CharacterActor.SetCharacter";
+        payload.checkIsMainPlayer = true;
+        static_cast<void>(
+            c->methodHooks->with_runtime(c->methodHooks->user, lease.lease, PreCaptureCompanionRig, &payload));
+    }
+
+    original(self, entityGo, method);
+
+    if (payload.didCapture && c->methodHooks->with_runtime) {
+        static_cast<void>(
+            c->methodHooks->with_runtime(c->methodHooks->user, lease.lease, PostCommitCompanionRig, &payload));
+    }
+}
+
+void CABBIRD_CALL CharResUnitOnMountedDetour(rt::Object* self, rt::Object* instanceTr,
+                                             const CabbirdMethodInfoV1* method) noexcept {
+    auto* c = g_active.load(std::memory_order_acquire);
+    if (!c) return;
+    const auto original = reinterpret_cast<VoidObjArgFn>(c->charResUnitMountedHook.passthrough);
+    if (!original) return;
+
+    const MethodHookLease lease(c->methodHooks, c->charResUnitMountedHook.info.handle);
+    if (!lease) {
+        original(self, instanceTr, method);
+        return;
+    }
+
+    RigCapturePayload payload{};
+    if (instanceTr && CanRunGameDetour(*c, c->charResUnitMountedHook, method) &&
+        c->flagEnabled.load(std::memory_order_acquire) && c->flagSyncHeroSkins.load(std::memory_order_acquire) &&
+        c->engine.HeroSkins().HasActiveSkins() && c->methodHooks->with_runtime) {
+        payload.context = c;
+        payload.argObj = instanceTr;
+        payload.sourceTag = "CharacterResUnit.OnMounted";
+        payload.argIsTransform = true;
+        static_cast<void>(
+            c->methodHooks->with_runtime(c->methodHooks->user, lease.lease, PreCaptureCompanionRig, &payload));
+    }
+
+    original(self, instanceTr, method);
+
+    if (payload.didCapture && c->methodHooks->with_runtime) {
+        static_cast<void>(
+            c->methodHooks->with_runtime(c->methodHooks->user, lease.lease, PostCommitCompanionRig, &payload));
+    }
+}
+
+void CABBIRD_CALL DormSetCharacterDetour(rt::Object* self, rt::Object* entityGo, bool flag,
+                                         const CabbirdMethodInfoV1* method) noexcept {
+    auto* c = g_active.load(std::memory_order_acquire);
+    if (!c) return;
+    const auto original = reinterpret_cast<VoidObjBoolArgFn>(c->dormSetCharHook.passthrough);
+    if (!original) return;
+
+    const MethodHookLease lease(c->methodHooks, c->dormSetCharHook.info.handle);
+    if (!lease) {
+        original(self, entityGo, flag, method);
+        return;
+    }
+
+    RigCapturePayload payload{};
+    if (entityGo && CanRunGameDetour(*c, c->dormSetCharHook, method) &&
+        c->flagEnabled.load(std::memory_order_acquire) && c->flagSyncHeroSkins.load(std::memory_order_acquire) &&
+        c->flagIncludeDorm.load(std::memory_order_acquire) && c->engine.HeroSkins().HasActiveSkins() &&
+        c->methodHooks->with_runtime) {
+        payload.context = c;
+        payload.actor = self;
+        payload.argObj = entityGo;
+        payload.actorBaseType = OutfitEngine::kDormActor;
+        payload.sourceTag = "DormCharActor.SetCharacter";
+        payload.isDorm = true;
+        static_cast<void>(
+            c->methodHooks->with_runtime(c->methodHooks->user, lease.lease, PreCaptureCompanionRig, &payload));
+    }
+
+    original(self, entityGo, flag, method);
+
+    if (payload.didCapture && c->methodHooks->with_runtime) {
+        static_cast<void>(
+            c->methodHooks->with_runtime(c->methodHooks->user, lease.lease, PostCommitCompanionRig, &payload));
+    }
+}
+
+CabbirdStatusV1 CABBIRD_CALL PreClothUpdateRuntime(void* raw, const CabbirdIl2CppApiV2* api) noexcept {
+    auto* c = static_cast<Context*>(raw);
+    if (!api || !c) return Ok();
+    try {
+        rt::Runtime r(*api, &c->engine.Cache());
+        c->rigGuard.OnPreClothUpdate(r, c->flagFixCompanionPose.load(std::memory_order_acquire),
+                                     c->flagEnableCompanionCloth.load(std::memory_order_acquire),
+                                     c->flagFullCompanionCloth.load(std::memory_order_acquire),
+                                     c->flagIncludeDorm.load(std::memory_order_acquire));
+    } catch (...) {}
+    return Ok();
+}
+
+void CABBIRD_CALL ClothUpdateDetour(rt::Object* self, const CabbirdMethodInfoV1* method) noexcept {
+    auto* c = g_active.load(std::memory_order_acquire);
+    if (!c) return;
+    const auto original = reinterpret_cast<VoidNoArgFn>(c->clothUpdateHook.passthrough);
+    if (!original) return;
+
+    const MethodHookLease lease(c->methodHooks, c->clothUpdateHook.info.handle);
+    if (!lease) {
+        original(self, method);
+        return;
+    }
+
+    if (c->rigGuard.HasActiveRigs() && CanRunGameDetour(*c, c->clothUpdateHook, method) &&
+        c->flagEnabled.load(std::memory_order_acquire) && c->flagSyncHeroSkins.load(std::memory_order_acquire) &&
+        c->methodHooks->with_runtime) {
+        static_cast<void>(c->methodHooks->with_runtime(c->methodHooks->user, lease.lease, PreClothUpdateRuntime, c));
+    }
+
+    original(self, method);
+}
+
+// ============================================================================
 // Method hook management
 // ============================================================================
 
@@ -886,6 +1097,10 @@ void ReleaseHookSlot(const CabbirdUnityMethodHookServiceV1* hooks, MethodHookSlo
 }
 
 void ReleaseMethodHooks(Context& c) noexcept {
+    ReleaseHookSlot(c.methodHooks, c.clothUpdateHook);
+    ReleaseHookSlot(c.methodHooks, c.dormSetCharHook);
+    ReleaseHookSlot(c.methodHooks, c.charResUnitMountedHook);
+    ReleaseHookSlot(c.methodHooks, c.charActorSetCharHook);
     ReleaseHookSlot(c.methodHooks, c.npcDataModePathHook);
     ReleaseHookSlot(c.methodHooks, c.dormResMgrLoadHook);
     ReleaseHookSlot(c.methodHooks, c.dormRealHeroPathHook);
@@ -1074,11 +1289,34 @@ void SyncMethodHooks(Context& c, const CabbirdIl2CppApiV2& api, const Settings& 
                     reinterpret_cast<void*>(&NpcDataGetModePathDetour),
                     "io.github.yufermion.skin-unified.npc-data-mode-path");
 
-    outHeroDesired = (wantStoryCompanions ? 5u : 0u) + (wantDormCompanions ? 3u : 0u) + (wantWorldNpcs ? 1u : 0u);
+    const bool wantRigGuard = wantStoryCompanions &&
+                              (settings.fixCompanionHairPose != 0 || settings.enableCompanionClothPhysics != 0);
+    SyncOneHookAuto(c, api, c.charActorSetCharHook, wantRigGuard, true, CABBIRD_UNITY_METHOD_V1_INSTANCE,
+                    OutfitEngine::kCharActor, "SetCharacter", "System.Void", {OutfitEngine::kUnityGameObject},
+                    reinterpret_cast<void*>(&CharActorSetCharacterDetour),
+                    "io.github.yufermion.skin-unified.char-actor-set-character");
+    SyncOneHookAuto(c, api, c.charResUnitMountedHook, wantRigGuard, true, CABBIRD_UNITY_METHOD_V1_INSTANCE,
+                    OutfitEngine::kCharResUnit, "OnMounted", "System.Void", {OutfitEngine::kUnityTransform},
+                    reinterpret_cast<void*>(&CharResUnitOnMountedDetour),
+                    "io.github.yufermion.skin-unified.char-res-unit-mounted");
+    SyncOneHookAuto(c, api, c.dormSetCharHook, wantRigGuard && wantDormCompanions, true,
+                    CABBIRD_UNITY_METHOD_V1_INSTANCE, OutfitEngine::kDormCharActor, "SetCharacter", "System.Void",
+                    {OutfitEngine::kUnityGameObject, "System.Boolean"},
+                    reinterpret_cast<void*>(&DormSetCharacterDetour),
+                    "io.github.yufermion.skin-unified.dorm-set-character");
+    SyncOneHookAuto(c, api, c.clothUpdateHook, wantRigGuard, true, CABBIRD_UNITY_METHOD_V1_INSTANCE,
+                    OutfitEngine::kMc2ClothMgr, "ClothUpdate", "System.Void", {},
+                    reinterpret_cast<void*>(&ClothUpdateDetour),
+                    "io.github.yufermion.skin-unified.mc2-cloth-update");
+
+    outHeroDesired = (wantStoryCompanions ? 5u : 0u) + (wantDormCompanions ? 3u : 0u) + (wantWorldNpcs ? 1u : 0u) +
+                     (wantRigGuard ? (wantDormCompanions ? 4u : 3u) : 0u);
     outHeroAttached = 0u;
-    const MethodHookSlot* heroSlots[] = {&c.resUnitLoadHook,       &c.charActorAutoLoadHook, &c.charActorInitHook,
-                                         &c.storyRealHeroPathHook, &c.storyResMgrLoadHook,   &c.dormCharActorInitHook,
-                                         &c.dormRealHeroPathHook,  &c.dormResMgrLoadHook,    &c.npcDataModePathHook};
+    const MethodHookSlot* heroSlots[] = {
+        &c.resUnitLoadHook,       &c.charActorAutoLoadHook, &c.charActorInitHook,    &c.storyRealHeroPathHook,
+        &c.storyResMgrLoadHook,   &c.dormCharActorInitHook, &c.dormRealHeroPathHook, &c.dormResMgrLoadHook,
+        &c.npcDataModePathHook,   &c.charActorSetCharHook,  &c.charResUnitMountedHook,
+        &c.dormSetCharHook,       &c.clothUpdateHook};
     for (const auto* s : heroSlots) {
         if (s->info.handle.id != 0u) ++outHeroAttached;
     }
@@ -1112,52 +1350,33 @@ CabbirdStatusV1 CABBIRD_CALL RunGameTick(void* raw, const CabbirdIl2CppApiV2* ap
         c.engine.Tick(*api, payload.settings, payload.signalPending, payload.forceReapply, hooksAttached,
                       heroHooksAttached, heroHooksDesired, snapshot, warning);
 
-        if (snapshot.storyActive) {
-            const bool wantMc2 = c.expEnableMc2.load(std::memory_order_acquire) != 0;
-            const bool wantBoost = c.expBoostWeight.load(std::memory_order_acquire) != 0;
-            const bool wantLod0 = c.expForceLod0.load(std::memory_order_acquire) != 0;
-            const bool changed = (wantMc2 != c.expState.prevEnableMc2) ||
-                                 (wantBoost != c.expState.prevBoostWeight) ||
-                                 (wantLod0 != c.expState.prevForceLod0);
-            const bool anyOn = wantMc2 || wantBoost || wantLod0;
-            if (changed || (anyOn && (++c.expTickCounter % 15u == 0u))) {
-                rt::Runtime expRt(*api);
-                ApplyLiveDiagExperiments(expRt, c.engine.HeroSkins(), wantMc2, wantBoost, wantLod0, c.expState);
+        if (!snapshot.worldReady) {
+            c.rigGuard.Clear();
+            c.rigFallbackTickCounter = 0u;
+        } else if ((snapshot.storyActive || snapshot.dormActive) && payload.settings.enabled != 0 &&
+                   payload.settings.syncHeroSkins != 0 &&
+                   (payload.settings.fixCompanionHairPose != 0 || payload.settings.enableCompanionClothPhysics != 0)) {
+            if (payload.forceReapply || (!c.rigGuard.HasActiveRigs() && (++c.rigFallbackTickCounter % 30u == 1u))) {
+                rt::Runtime guardRt(*api, &c.engine.Cache());
+                c.rigGuard.EnsureLiveStoryRigsTracked(guardRt, c.engine.HeroSkins(),
+                                                      payload.settings.includeDormStory != 0);
             }
         } else {
-            c.expState = {};
-            c.expTickCounter = 0u;
+            c.rigFallbackTickCounter = 0u;
         }
 
-        bool autoDumpNow = false;
-        if (snapshot.storyActive && snapshot.totalHeroSkinSwaps > 0u) {
-            const std::int32_t tagId = snapshot.storyId != 0 ? snapshot.storyId : -1;
-            if (tagId != c.autoDiagStoryId) {
-                ++c.autoDiagDelayTicks;
-                if (c.autoDiagDelayTicks >= 120u) {
-                    c.autoDiagStoryId = tagId;
-                    c.autoDiagDelayTicks = 0u;
-                    autoDumpNow = true;
-                }
-            }
-        } else if (!snapshot.storyActive) {
-            c.autoDiagStoryId = 0;
-            c.autoDiagDelayTicks = 0u;
-        }
-
-        if (payload.dumpDiag || autoDumpNow) {
-            rt::Runtime diagRt(*api);
-            std::string report = BuildStoryDiagnosticsReport(diagRt, c.engine.HeroSkins(), plugin_metadata::version);
+        if (payload.dumpDiag) {
+            rt::Runtime diagRt(*api, &c.engine.Cache());
+            std::string report =
+                BuildStoryDiagnosticsReport(diagRt, c.engine.HeroSkins(), &c.rigGuard, plugin_metadata::version);
             LogInfoChunks(c, report);
-            if (payload.dumpDiag) {
-                const auto lines = static_cast<std::uint32_t>(std::count(report.begin(), report.end(), '\n'));
-                {
-                    std::scoped_lock lock(c.diagReportMutex);
-                    c.pendingClipboardReport = std::move(report);
-                }
-                c.lastDiagLineCount.store(lines > 0u ? lines : 1u, std::memory_order_release);
-                c.clipboardCopyPending.store(true, std::memory_order_release);
+            const auto lines = static_cast<std::uint32_t>(std::count(report.begin(), report.end(), '\n'));
+            {
+                std::scoped_lock lock(c.diagReportMutex);
+                c.pendingClipboardReport = std::move(report);
             }
+            c.lastDiagLineCount.store(lines > 0u ? lines : 1u, std::memory_order_release);
+            c.clipboardCopyPending.store(true, std::memory_order_release);
         }
 
         {
@@ -1177,6 +1396,7 @@ CabbirdStatusV1 CABBIRD_CALL RunGameTick(void* raw, const CabbirdIl2CppApiV2* ap
 
 CabbirdStatusV1 CABBIRD_CALL RunCleanupGame(void* raw, const CabbirdIl2CppApiV2* api) noexcept {
     auto& c = *static_cast<Context*>(raw);
+    c.rigGuard.Clear();
     if (api && api->struct_size >= sizeof(*api) && api->api_version == 2u) {
         c.engine.CleanupGame(*api);
     }
@@ -1218,6 +1438,9 @@ CabbirdStatusV1 CABBIRD_CALL Load(const CabbirdHostApiV1* host, void** output) n
         c->flagSyncHeroSkins.store(c->settings.syncHeroSkins != 0, std::memory_order_release);
         c->flagIncludeDorm.store(c->settings.includeDormStory != 0, std::memory_order_release);
         c->flagSyncWorldNpcs.store(c->settings.syncWorldHeroNpcs != 0, std::memory_order_release);
+        c->flagFixCompanionPose.store(c->settings.fixCompanionHairPose != 0, std::memory_order_release);
+        c->flagEnableCompanionCloth.store(c->settings.enableCompanionClothPhysics != 0, std::memory_order_release);
+        c->flagFullCompanionCloth.store(c->settings.fullCompanionClothPhysics != 0, std::memory_order_release);
 
         const auto reg = c->lifecycle->register_stop_cleanup(c->lifecycle->user, OnGameStopCleanup, c.get(),
                                                              &c->stopCleanup);
@@ -1259,6 +1482,7 @@ CabbirdStatusV1 CABBIRD_CALL Stop(void* raw, std::uint32_t) noexcept {
         c.running.store(false, std::memory_order_release);
 
         ReleaseMethodHooks(c);
+        c.rigGuard.Clear();
 
         CabbirdStatusV1 result = Ok();
         if (c.stopCleanup.id != 0u) {
@@ -1306,6 +1530,9 @@ void CABBIRD_CALL Update(void* raw, double) noexcept {
         c.flagSyncHeroSkins.store(settings.syncHeroSkins != 0, std::memory_order_release);
         c.flagIncludeDorm.store(settings.includeDormStory != 0, std::memory_order_release);
         c.flagSyncWorldNpcs.store(settings.syncWorldHeroNpcs != 0, std::memory_order_release);
+        c.flagFixCompanionPose.store(settings.fixCompanionHairPose != 0, std::memory_order_release);
+        c.flagEnableCompanionCloth.store(settings.enableCompanionClothPhysics != 0, std::memory_order_release);
+        c.flagFullCompanionCloth.store(settings.fullCompanionClothPhysics != 0, std::memory_order_release);
 
         TickPayload payload{};
         payload.context = &c;
@@ -1371,6 +1598,20 @@ void CABBIRD_CALL Draw(void* raw, const CabbirdUiServiceV1* ui) noexcept {
                          StringView(c.text.Label("settings.sync_world_hero_npcs",
                                                  "Also sync companion skins for world quest NPCs", "su.world_npcs")),
                          &c.settings.syncWorldHeroNpcs);
+            ui->checkbox(ui->user,
+                         StringView(c.text.Label("settings.fix_companion_hair_pose",
+                                                 "Fix hair & cloth bone conflict for companion skins", "su.fix_pose")),
+                         &c.settings.fixCompanionHairPose);
+            ui->checkbox(ui->user,
+                         StringView(c.text.Label("settings.enable_companion_cloth",
+                                                 "Enable cloth & hair physics for companion skins (MagicaCloth2)",
+                                                 "su.mc2_on")),
+                         &c.settings.enableCompanionClothPhysics);
+            ui->checkbox(ui->user,
+                         StringView(c.text.Label("settings.full_companion_cloth_weight",
+                                                 "Full cloth physics strength (1.0; off uses default 0.2)",
+                                                 "su.mc2_full")),
+                         &c.settings.fullCompanionClothPhysics);
 
             ui->separator(ui->user);
             ui->text(ui->user, StringView(c.text.Text("settings.section_parts", "Protagonist outfit parts")));
@@ -1402,31 +1643,6 @@ void CABBIRD_CALL Draw(void* raw, const CabbirdUiServiceV1* ui) noexcept {
                            0.0f, 0.0f) != 0) {
                 c.forceReapplyPending.store(true, std::memory_order_release);
             }
-
-            ui->separator(ui->user);
-            ui->text(ui->user, StringView(c.text.Text("diag.section_tests", "Diagnostics & live tests")));
-            int tMc2 = c.expEnableMc2.load(std::memory_order_acquire);
-            if (ui->checkbox(ui->user,
-                             StringView(c.text.Label("diag.test_mc2", "Test: Enable MagicaCloth2 on swapped skins",
-                                                     "su.exp_mc2")),
-                             &tMc2) != 0) {
-                c.expEnableMc2.store(tMc2 != 0 ? 1 : 0, std::memory_order_release);
-            }
-            int tBoost = c.expBoostWeight.load(std::memory_order_acquire);
-            if (ui->checkbox(ui->user,
-                             StringView(c.text.Label("diag.test_mc2_weight", "Test: Boost cloth physics weight to 1.0",
-                                                     "su.exp_mc2w")),
-                             &tBoost) != 0) {
-                c.expBoostWeight.store(tBoost != 0 ? 1 : 0, std::memory_order_release);
-            }
-            int tLod0 = c.expForceLod0.load(std::memory_order_acquire);
-            if (ui->checkbox(ui->user,
-                             StringView(c.text.Label("diag.test_lod0", "Test: Force LOD0 on swapped skins",
-                                                     "su.exp_lod0")),
-                             &tLod0) != 0) {
-                c.expForceLod0.store(tLod0 != 0 ? 1 : 0, std::memory_order_release);
-            }
-
             if (ui->button(ui->user,
                            StringView(c.text.Label("actions.copy_diag", "Copy story diagnostics", "su.copy_diag")),
                            0.0f, 0.0f) != 0) {
