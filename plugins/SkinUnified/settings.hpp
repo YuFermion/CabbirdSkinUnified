@@ -14,10 +14,12 @@
 namespace skin_unified {
 
 inline constexpr char kConfigSchemaId[] = "skin-unified-settings";
-inline constexpr std::uint32_t kConfigSchemaVersion = 1u;
+inline constexpr std::uint32_t kConfigSchemaVersion = 2u;
 
 struct Settings {
     int enabled{1};
+    int syncHeroSkins{1};
+    int syncWorldHeroNpcs{1};
     int includeAccessories{1};
     int includeStockings{1};
     int includeWeapon{0};
@@ -29,6 +31,8 @@ struct Settings {
 
 inline void Sanitize(Settings& s) noexcept {
     s.enabled = s.enabled ? 1 : 0;
+    s.syncHeroSkins = s.syncHeroSkins ? 1 : 0;
+    s.syncWorldHeroNpcs = s.syncWorldHeroNpcs ? 1 : 0;
     s.includeAccessories = s.includeAccessories ? 1 : 0;
     s.includeStockings = s.includeStockings ? 1 : 0;
     s.includeWeapon = s.includeWeapon ? 1 : 0;
@@ -42,6 +46,8 @@ inline std::string_view ConfigSchemaJson() noexcept {
   "additionalProperties": false,
   "properties": {
     "enabled": { "type": "integer", "minimum": 0, "maximum": 1 },
+    "syncHeroSkins": { "type": "integer", "minimum": 0, "maximum": 1 },
+    "syncWorldHeroNpcs": { "type": "integer", "minimum": 0, "maximum": 1 },
     "includeAccessories": { "type": "integer", "minimum": 0, "maximum": 1 },
     "includeStockings": { "type": "integer", "minimum": 0, "maximum": 1 },
     "includeWeapon": { "type": "integer", "minimum": 0, "maximum": 1 },
@@ -50,6 +56,8 @@ inline std::string_view ConfigSchemaJson() noexcept {
   },
   "required": [
     "enabled",
+    "syncHeroSkins",
+    "syncWorldHeroNpcs",
     "includeAccessories",
     "includeStockings",
     "includeWeapon",
@@ -66,6 +74,8 @@ inline std::string SerializeSettings(const Settings& raw) {
     out.imbue(std::locale::classic());
     out << "{"
         << "\"enabled\":" << s.enabled << ","
+        << "\"syncHeroSkins\":" << s.syncHeroSkins << ","
+        << "\"syncWorldHeroNpcs\":" << s.syncWorldHeroNpcs << ","
         << "\"includeAccessories\":" << s.includeAccessories << ","
         << "\"includeStockings\":" << s.includeStockings << ","
         << "\"includeWeapon\":" << s.includeWeapon << ","
@@ -132,6 +142,8 @@ inline bool ParseSettings(const CabbirdJsonServiceV1* json, std::string_view doc
     };
 
     read_toggle("enabled", loaded.enabled);
+    read_toggle("syncHeroSkins", loaded.syncHeroSkins);
+    read_toggle("syncWorldHeroNpcs", loaded.syncWorldHeroNpcs);
     read_toggle("includeAccessories", loaded.includeAccessories);
     read_toggle("includeStockings", loaded.includeStockings);
     read_toggle("includeWeapon", loaded.includeWeapon);

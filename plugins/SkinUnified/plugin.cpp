@@ -10,10 +10,13 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <initializer_list>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace {
 
@@ -77,8 +80,25 @@ struct Context {
 
     CabbirdGenerationHandleV1 window{};
     CabbirdGenerationHandleV1 stopCleanup{};
+
+    // Protagonist story trigger hooks
     MethodHookSlot tryCreateHook{};
     MethodHookSlot setMainPlayerHook{};
+
+    // Companion hero skin hooks (Story ResStream, CharacterActor, RuntimeHelper, ResManager)
+    MethodHookSlot resUnitLoadHook{};
+    MethodHookSlot charActorAutoLoadHook{};
+    MethodHookSlot charActorInitHook{};
+    MethodHookSlot storyRealHeroPathHook{};
+    MethodHookSlot storyResMgrLoadHook{};
+
+    // Companion hero skin hooks (DormProcess)
+    MethodHookSlot dormCharActorInitHook{};
+    MethodHookSlot dormRealHeroPathHook{};
+    MethodHookSlot dormResMgrLoadHook{};
+
+    // Companion hero skin hook (World Quest Hero NPC / NpcDialog)
+    MethodHookSlot npcDataModePathHook{};
 
     OutfitEngine engine;
 
@@ -86,6 +106,12 @@ struct Context {
     std::atomic<DWORD> gameThreadId{};
     std::atomic<bool> storySignalPending{};
     std::atomic<bool> forceReapplyPending{};
+
+    // Lock-free cached setting flags for ultra-fast detour guards
+    std::atomic<bool> flagEnabled{true};
+    std::atomic<bool> flagSyncHeroSkins{true};
+    std::atomic<bool> flagIncludeDorm{true};
+    std::atomic<bool> flagSyncWorldNpcs{true};
 
     std::mutex statusMutex;
     RuntimeSnapshot status{};
@@ -107,6 +133,20 @@ void LogWarningOnce(Context& c, std::string_view message) noexcept {
     } catch (...) {}
 }
 
+bool MatchesHookMethod(const MethodHookSlot& slot, const CabbirdMethodInfoV1* method) noexcept {
+    return (slot.info.flags & CABBIRD_UNITY_METHOD_HOOK_V1_INTERPRETED) == 0u ||
+           (method != nullptr && method == slot.method);
+}
+
+bool CanRunGameDetour(const Context& c, const MethodHookSlot& slot, const CabbirdMethodInfoV1* method) noexcept {
+    return MatchesHookMethod(slot, method) && c.running.load(std::memory_order_acquire) &&
+           GetCurrentThreadId() == c.gameThreadId.load(std::memory_order_acquire);
+}
+
+// ============================================================================
+// Protagonist signal detours (Phase 1)
+// ============================================================================
+
 using TryCreateMainPlayerFn = void(CABBIRD_CALL*)(rt::Object*, const CabbirdMethodInfoV1*);
 using SetMainPlayerFn = void(CABBIRD_CALL*)(rt::Object*, rt::Object*, const CabbirdMethodInfoV1*);
 
@@ -122,14 +162,9 @@ void CABBIRD_CALL TryCreateMainPlayerDetour(rt::Object* self, const CabbirdMetho
         return;
     }
 
-    const bool matchesMethod =
-        (c->tryCreateHook.info.flags & CABBIRD_UNITY_METHOD_HOOK_V1_INTERPRETED) == 0u ||
-        (method != nullptr && method == c->tryCreateHook.method);
-
+    const bool matches = CanRunGameDetour(*c, c->tryCreateHook, method);
     original(self, method);
-
-    if (matchesMethod && c->running.load(std::memory_order_acquire) &&
-        GetCurrentThreadId() == c->gameThreadId.load(std::memory_order_acquire)) {
+    if (matches) {
         c->storySignalPending.store(true, std::memory_order_release);
     }
 }
@@ -147,17 +182,586 @@ void CABBIRD_CALL SetMainPlayerDetour(rt::Object* self, rt::Object* playGo,
         return;
     }
 
-    const bool matchesMethod =
-        (c->setMainPlayerHook.info.flags & CABBIRD_UNITY_METHOD_HOOK_V1_INTERPRETED) == 0u ||
-        (method != nullptr && method == c->setMainPlayerHook.method);
-
+    const bool matches = CanRunGameDetour(*c, c->setMainPlayerHook, method);
     original(self, playGo, method);
-
-    if (matchesMethod && c->running.load(std::memory_order_acquire) &&
-        GetCurrentThreadId() == c->gameThreadId.load(std::memory_order_acquire)) {
+    if (matches) {
         c->storySignalPending.store(true, std::memory_order_release);
     }
 }
+
+// ============================================================================
+// Companion hero skin runtime helpers (executed inside methodHooks->with_runtime)
+// ============================================================================
+
+bool IsUnityAliveInRuntime(rt::Runtime& r, rt::Object* obj) noexcept {
+    if (!obj) return false;
+    try {
+        const auto* opImp = r.TryMethod(OutfitEngine::kUnityObject, "op_Implicit", "System.Boolean",
+                                        {OutfitEngine::kUnityObject}, true);
+        if (!opImp) return true;
+        return r.Value<bool>(r.Invoke(opImp, nullptr, {obj}));
+    } catch (...) {
+        return false;
+    }
+}
+
+// 1. StoryResUnit.Load prepare / restore
+struct ResUnitSwapPayload {
+    Context* context{};
+    rt::Object* unit{};
+    bool didSwapEntryPath{};
+    std::string origSourcePath;
+};
+
+CabbirdStatusV1 CABBIRD_CALL PrepareResUnitLoad(void* raw, const CabbirdIl2CppApiV2* api) noexcept {
+    auto& p = *static_cast<ResUnitSwapPayload*>(raw);
+    if (!api || !p.context || !p.unit) return MakeStatus(CABBIRD_STATUS_V1_UNAVAILABLE);
+    try {
+        rt::Runtime r(*api);
+        auto* charUnitCls = r.TryClass(OutfitEngine::kCharResUnit);
+        if (!charUnitCls || !r.Is(p.unit, charUnitCls)) return Ok();
+        if (auto* mainUnitCls = r.TryClass(OutfitEngine::kMainPlayerResUnit); mainUnitCls && r.Is(p.unit, mainUnitCls)) {
+            return Ok();
+        }
+
+        auto* fEntry = r.TryField(OutfitEngine::kStoryResUnit, "entry", OutfitEngine::kStoryResEntry);
+        auto* fRealPath = r.TryField(OutfitEngine::kStoryResUnit, "realPath", "System.String");
+        auto* fSourcePath = r.TryField(OutfitEngine::kStoryResEntry, "sourcePath", "System.String");
+        if (!fEntry || !fSourcePath) return Ok();
+
+        auto* entry = r.Read<rt::Object*>(p.unit, fEntry);
+        if (!entry) return Ok();
+
+        if (auto* charEntryCls = r.TryClass(OutfitEngine::kCharResEntry); charEntryCls && r.Is(entry, charEntryCls)) {
+            if (auto* fMain = r.TryField(charEntryCls, "isMainPlayer", "System.Boolean")) {
+                if (r.Read<bool>(entry, fMain)) return Ok();
+            }
+        }
+
+        std::string sourcePath;
+        if (auto* sObj = r.Read<rt::Object*>(entry, fSourcePath)) {
+            if (auto s = r.View().ReadString(sObj)) sourcePath = *s;
+        }
+        std::string realPath;
+        if (fRealPath) {
+            if (auto* rObj = r.Read<rt::Object*>(p.unit, fRealPath)) {
+                if (auto s = r.View().ReadString(rObj)) realPath = *s;
+            }
+        }
+
+        const std::string& probePath = !sourcePath.empty() ? sourcePath : realPath;
+        if (probePath.empty()) return Ok();
+
+        const auto match = p.context->engine.HeroSkins().MatchPath(probePath);
+        if (!match) return Ok();
+
+        const auto verified = HeroSkinRegistry::VerifyReplacementPath(r, probePath, *match);
+        if (!verified || verified->empty() || *verified == probePath) return Ok();
+
+        auto* newStr = r.String(*verified);
+        if (!sourcePath.empty()) {
+            p.origSourcePath = sourcePath;
+            r.SetRef(entry, fSourcePath, newStr);
+            p.didSwapEntryPath = true;
+        }
+        if (fRealPath && !realPath.empty()) {
+            r.SetRef(p.unit, fRealPath, newStr);
+        }
+        p.context->engine.HeroSkins().RecordSwap(match->heroId, match->skinUnitId, match->skinStem);
+    } catch (...) {}
+    return Ok();
+}
+
+CabbirdStatusV1 CABBIRD_CALL RestoreResUnitLoad(void* raw, const CabbirdIl2CppApiV2* api) noexcept {
+    auto& p = *static_cast<ResUnitSwapPayload*>(raw);
+    if (!api || !p.unit || !p.didSwapEntryPath) return Ok();
+    try {
+        rt::Runtime r(*api);
+        auto* fEntry = r.TryField(OutfitEngine::kStoryResUnit, "entry", OutfitEngine::kStoryResEntry);
+        auto* fSourcePath = r.TryField(OutfitEngine::kStoryResEntry, "sourcePath", "System.String");
+        if (!fEntry || !fSourcePath) return Ok();
+        if (auto* entry = r.Read<rt::Object*>(p.unit, fEntry)) {
+            r.SetRef(entry, fSourcePath, r.String(p.origSourcePath));
+        }
+    } catch (...) {}
+    return Ok();
+}
+
+// 2. CharacterActor.AutoLoadAssetReferernce & DormProcessCharacterActor.Init prepare / restore
+struct ActorSwapPayload {
+    Context* context{};
+    rt::Object* actor{};
+    const char* actorType{};
+    bool checkIsMainPlayer{};
+    bool swappedUnit{};
+    bool swappedPath{};
+    std::int32_t origUnitId{};
+    std::string origResPath;
+};
+
+CabbirdStatusV1 CABBIRD_CALL PrepareActorLoad(void* raw, const CabbirdIl2CppApiV2* api) noexcept {
+    auto& p = *static_cast<ActorSwapPayload*>(raw);
+    if (!api || !p.context || !p.actor || !p.actorType) return MakeStatus(CABBIRD_STATUS_V1_UNAVAILABLE);
+    try {
+        rt::Runtime r(*api);
+        if (p.checkIsMainPlayer) {
+            if (auto* fMain = r.TryField(p.actorType, "isMainPlayer", "System.Boolean")) {
+                if (r.Read<bool>(p.actor, fMain)) return Ok();
+            }
+        }
+        auto* fUnit = r.TryField(p.actorType, "unitId", "System.Int32");
+        auto* fPath = r.TryField(p.actorType, "resPath", "System.String");
+        if (!fUnit && !fPath) return Ok();
+
+        const std::int32_t origUnitId = fUnit ? r.Read<std::int32_t>(p.actor, fUnit) : 0;
+        if (origUnitId == OutfitEngine::kHeroIdMale || origUnitId == OutfitEngine::kHeroIdFemale) {
+            return Ok();
+        }
+        std::string origResPath;
+        if (fPath) {
+            if (auto* pathObj = r.Read<rt::Object*>(p.actor, fPath)) {
+                if (auto s = r.View().ReadString(pathObj)) origResPath = *s;
+            }
+        }
+
+        std::optional<HeroSkinMatch> match;
+        if (origUnitId > 0) {
+            match = p.context->engine.HeroSkins().MatchUnitId(origUnitId);
+        }
+        if (!match && !origResPath.empty()) {
+            match = p.context->engine.HeroSkins().MatchPath(origResPath);
+        }
+        if (!match) return Ok();
+
+        std::optional<std::string> verifiedPath;
+        if (!origResPath.empty()) {
+            verifiedPath = HeroSkinRegistry::VerifyReplacementPath(r, origResPath, *match);
+            if (!verifiedPath || verifiedPath->empty()) return Ok();
+        } else {
+            if (!HeroSkinRegistry::VerifySkinAssetAvailable(r, *match)) return Ok();
+        }
+
+        p.origUnitId = origUnitId;
+        p.origResPath = origResPath;
+
+        if (fUnit && (origUnitId == match->defaultUnitId || origUnitId == 0)) {
+            r.Set<std::int32_t>(p.actor, fUnit, match->skinUnitId);
+            p.swappedUnit = true;
+        }
+        if (fPath && !origResPath.empty() && verifiedPath && *verifiedPath != origResPath) {
+            r.SetRef(p.actor, fPath, r.String(*verifiedPath));
+            p.swappedPath = true;
+        }
+        if (p.swappedUnit || p.swappedPath) {
+            p.context->engine.HeroSkins().RecordSwap(match->heroId, match->skinUnitId, match->skinStem);
+        }
+    } catch (...) {}
+    return Ok();
+}
+
+CabbirdStatusV1 CABBIRD_CALL RestoreActorLoad(void* raw, const CabbirdIl2CppApiV2* api) noexcept {
+    auto& p = *static_cast<ActorSwapPayload*>(raw);
+    if (!api || !p.actor || !p.actorType || (!p.swappedUnit && !p.swappedPath)) return Ok();
+    try {
+        rt::Runtime r(*api);
+        if (p.swappedUnit) {
+            if (auto* fUnit = r.TryField(p.actorType, "unitId", "System.Int32")) {
+                r.Set<std::int32_t>(p.actor, fUnit, p.origUnitId);
+            }
+        }
+        if (p.swappedPath) {
+            if (auto* fPath = r.TryField(p.actorType, "resPath", "System.String")) {
+                r.SetRef(p.actor, fPath, p.origResPath.empty() ? nullptr : r.String(p.origResPath));
+            }
+        }
+    } catch (...) {}
+    return Ok();
+}
+
+// 3. CharacterActor.Init: redirect uninstantiated prefab assetReference to AutoLoadAssetReferernce
+struct CharActorInitPayload {
+    Context* context{};
+    rt::Object* actor{};
+    bool restoreFields{};
+    std::int32_t origUnitId{};
+    std::string origResPath;
+};
+
+CabbirdStatusV1 CABBIRD_CALL PrepareCharActorInit(void* raw, const CabbirdIl2CppApiV2* api) noexcept {
+    auto& p = *static_cast<CharActorInitPayload*>(raw);
+    if (!api || !p.context || !p.actor) return MakeStatus(CABBIRD_STATUS_V1_UNAVAILABLE);
+    try {
+        rt::Runtime r(*api);
+        if (auto* fMain = r.TryField(OutfitEngine::kCharActor, "isMainPlayer", "System.Boolean")) {
+            if (r.Read<bool>(p.actor, fMain)) return Ok();
+        }
+        if (auto* fInit = r.TryField(OutfitEngine::kCharActor, "m_isInit", "System.Boolean")) {
+            if (r.Read<bool>(p.actor, fInit)) return Ok();
+        }
+        if (auto* fModelUid = r.TryField(OutfitEngine::kCharActor, "modelUid", "System.Int64")) {
+            if (r.Read<std::int64_t>(p.actor, fModelUid) != 0) return Ok();
+        }
+        if (auto* fEntityGo = r.TryField(OutfitEngine::kStoryActor, "m_entityGo", OutfitEngine::kUnityGameObject)) {
+            if (IsUnityAliveInRuntime(r, r.Read<rt::Object*>(p.actor, fEntityGo))) return Ok();
+        }
+        auto* fAssetRef = r.TryField(OutfitEngine::kCharActor, "assetReference", OutfitEngine::kUnityGameObject);
+        if (!fAssetRef) return Ok();
+        auto* assetRef = r.Read<rt::Object*>(p.actor, fAssetRef);
+        if (!IsUnityAliveInRuntime(r, assetRef)) return Ok();
+
+        // Only redirect uninstantiated Prefab assets (Scene.IsValid() == false). Never touch live scene children.
+        const auto* getScene = r.TryMethod(OutfitEngine::kUnityGameObject, "get_scene", OutfitEngine::kUnityScene);
+        const auto* isValid = r.TryMethod(OutfitEngine::kUnityScene, "IsValid", "System.Boolean");
+        if (!getScene || !isValid) return Ok();
+        auto* sceneBox = r.Invoke(getScene, assetRef);
+        if (!sceneBox || r.Value<bool>(r.Invoke(isValid, sceneBox))) return Ok();
+
+        auto* fUnit = r.TryField(OutfitEngine::kCharActor, "unitId", "System.Int32");
+        auto* fPath = r.TryField(OutfitEngine::kCharActor, "resPath", "System.String");
+        const std::int32_t origUnitId = fUnit ? r.Read<std::int32_t>(p.actor, fUnit) : 0;
+        if (origUnitId == OutfitEngine::kHeroIdMale || origUnitId == OutfitEngine::kHeroIdFemale) return Ok();
+
+        std::string origResPath;
+        if (fPath) {
+            if (auto* pathObj = r.Read<rt::Object*>(p.actor, fPath)) {
+                if (auto s = r.View().ReadString(pathObj)) origResPath = *s;
+            }
+        }
+
+        std::optional<HeroSkinMatch> match;
+        if (origUnitId > 0) match = p.context->engine.HeroSkins().MatchUnitId(origUnitId);
+        if (!match && !origResPath.empty()) match = p.context->engine.HeroSkins().MatchPath(origResPath);
+        if (!match) {
+            if (const auto* getName = r.TryMethod(OutfitEngine::kUnityObject, "get_name", "System.String")) {
+                if (auto* nameObj = r.Invoke(getName, assetRef)) {
+                    if (auto nameStr = r.View().ReadString(nameObj)) {
+                        match = p.context->engine.HeroSkins().MatchPath(*nameStr);
+                    }
+                }
+            }
+        }
+        if (!match) return Ok();
+        if (!HeroSkinRegistry::VerifySkinAssetAvailable(r, *match)) return Ok();
+
+        // Clear assetReference so CharacterActor.Init falls into AutoLoadAssetReferernce().
+        r.SetRef(p.actor, fAssetRef, nullptr);
+        if (origUnitId == 0 || origResPath.empty()) {
+            p.origUnitId = origUnitId;
+            p.origResPath = origResPath;
+            if (origUnitId == 0 && fUnit) {
+                r.Set<std::int32_t>(p.actor, fUnit, match->skinUnitId);
+            }
+            if (origResPath.empty() && fPath && !match->canonicalSkinPath.empty()) {
+                r.SetRef(p.actor, fPath, r.String(match->canonicalSkinPath));
+            }
+            p.restoreFields = true;
+            if (origUnitId == 0) {
+                p.context->engine.HeroSkins().RecordSwap(match->heroId, match->skinUnitId, match->skinStem);
+            }
+        }
+    } catch (...) {}
+    return Ok();
+}
+
+CabbirdStatusV1 CABBIRD_CALL RestoreCharActorInit(void* raw, const CabbirdIl2CppApiV2* api) noexcept {
+    auto& p = *static_cast<CharActorInitPayload*>(raw);
+    if (!api || !p.actor || !p.restoreFields) return Ok();
+    try {
+        rt::Runtime r(*api);
+        if (auto* fUnit = r.TryField(OutfitEngine::kCharActor, "unitId", "System.Int32")) {
+            r.Set<std::int32_t>(p.actor, fUnit, p.origUnitId);
+        }
+        if (auto* fPath = r.TryField(OutfitEngine::kCharActor, "resPath", "System.String")) {
+            r.SetRef(p.actor, fPath, p.origResPath.empty() ? nullptr : r.String(p.origResPath));
+        }
+    } catch (...) {}
+    return Ok();
+}
+
+// 4. Path-rewriting helper for GetRealHeroPath / LoadRes / NpcData.GetModePath
+struct PathRewritePayload {
+    Context* context{};
+    rt::Object* inputPathObj{};
+    rt::Object* replacementPathObj{};
+};
+
+CabbirdStatusV1 CABBIRD_CALL RewritePathRuntime(void* raw, const CabbirdIl2CppApiV2* api) noexcept {
+    auto& p = *static_cast<PathRewritePayload*>(raw);
+    p.replacementPathObj = nullptr;
+    if (!api || !p.context || !p.inputPathObj || !api->il2cpp_string_new_len) {
+        return MakeStatus(CABBIRD_STATUS_V1_UNAVAILABLE);
+    }
+    try {
+        rt::Runtime r(*api);
+        const auto inputOpt = r.View().ReadString(p.inputPathObj);
+        if (!inputOpt || inputOpt->empty()) return Ok();
+
+        const auto match = p.context->engine.HeroSkins().MatchPath(*inputOpt);
+        if (!match) return Ok();
+
+        const auto verified = HeroSkinRegistry::VerifyReplacementPath(r, *inputOpt, *match);
+        if (!verified || verified->empty() || *verified == *inputOpt) return Ok();
+
+        // Allocate returned Il2CppString directly without keeping a cross-call GC handle;
+        // caller immediately returns it to managed IL2CPP or passes it into original().
+        auto* newStr = api->il2cpp_string_new_len(verified->data(), static_cast<std::uint32_t>(verified->size()));
+        if (newStr) {
+            p.replacementPathObj = newStr;
+            p.context->engine.HeroSkins().RecordSwap(match->heroId, match->skinUnitId, match->skinStem);
+        }
+    } catch (...) {}
+    return Ok();
+}
+
+// ============================================================================
+// Companion hero skin detours (Phase 2)
+// ============================================================================
+
+using ResUnitLoadFn = void(CABBIRD_CALL*)(rt::Object*, rt::Object*, const CabbirdMethodInfoV1*);
+using VoidInstanceFn = void(CABBIRD_CALL*)(rt::Object*, const CabbirdMethodInfoV1*);
+using GetRealHeroPathFn = rt::Object*(CABBIRD_CALL*)(rt::Object*, bool, bool*, const CabbirdMethodInfoV1*);
+using LoadResOutFn = rt::Object*(CABBIRD_CALL*)(rt::Object*, rt::Object**, rt::Object*, const CabbirdMethodInfoV1*);
+using StringInstanceFn = rt::Object*(CABBIRD_CALL*)(rt::Object*, const CabbirdMethodInfoV1*);
+
+void CABBIRD_CALL StoryResUnitLoadDetour(rt::Object* self, rt::Object* onLoaded,
+                                         const CabbirdMethodInfoV1* method) noexcept {
+    auto* c = g_active.load(std::memory_order_acquire);
+    if (!c) return;
+    const auto original = reinterpret_cast<ResUnitLoadFn>(c->resUnitLoadHook.passthrough);
+    if (!original) return;
+
+    const MethodHookLease lease(c->methodHooks, c->resUnitLoadHook.info.handle);
+    if (!lease) {
+        original(self, onLoaded, method);
+        return;
+    }
+
+    if (!CanRunGameDetour(*c, c->resUnitLoadHook, method) || !c->flagEnabled.load(std::memory_order_acquire) ||
+        !c->flagSyncHeroSkins.load(std::memory_order_acquire) || !c->engine.HeroSkins().HasActiveSkins() ||
+        !c->methodHooks->with_runtime) {
+        original(self, onLoaded, method);
+        return;
+    }
+
+    ResUnitSwapPayload payload{c, self, false, {}};
+    static_cast<void>(c->methodHooks->with_runtime(c->methodHooks->user, lease.lease, PrepareResUnitLoad, &payload));
+    original(self, onLoaded, method);
+    if (payload.didSwapEntryPath) {
+        static_cast<void>(
+            c->methodHooks->with_runtime(c->methodHooks->user, lease.lease, RestoreResUnitLoad, &payload));
+    }
+}
+
+void CABBIRD_CALL CharActorAutoLoadDetour(rt::Object* self, const CabbirdMethodInfoV1* method) noexcept {
+    auto* c = g_active.load(std::memory_order_acquire);
+    if (!c) return;
+    const auto original = reinterpret_cast<VoidInstanceFn>(c->charActorAutoLoadHook.passthrough);
+    if (!original) return;
+
+    const MethodHookLease lease(c->methodHooks, c->charActorAutoLoadHook.info.handle);
+    if (!lease) {
+        original(self, method);
+        return;
+    }
+
+    if (!CanRunGameDetour(*c, c->charActorAutoLoadHook, method) || !c->flagEnabled.load(std::memory_order_acquire) ||
+        !c->flagSyncHeroSkins.load(std::memory_order_acquire) || !c->engine.HeroSkins().HasActiveSkins() ||
+        !c->methodHooks->with_runtime) {
+        original(self, method);
+        return;
+    }
+
+    ActorSwapPayload payload{c, self, OutfitEngine::kCharActor, true, false, false, 0, {}};
+    static_cast<void>(c->methodHooks->with_runtime(c->methodHooks->user, lease.lease, PrepareActorLoad, &payload));
+    original(self, method);
+    if (payload.swappedUnit || payload.swappedPath) {
+        static_cast<void>(c->methodHooks->with_runtime(c->methodHooks->user, lease.lease, RestoreActorLoad, &payload));
+    }
+}
+
+void CABBIRD_CALL CharActorInitDetour(rt::Object* self, const CabbirdMethodInfoV1* method) noexcept {
+    auto* c = g_active.load(std::memory_order_acquire);
+    if (!c) return;
+    const auto original = reinterpret_cast<VoidInstanceFn>(c->charActorInitHook.passthrough);
+    if (!original) return;
+
+    const MethodHookLease lease(c->methodHooks, c->charActorInitHook.info.handle);
+    if (!lease) {
+        original(self, method);
+        return;
+    }
+
+    if (!CanRunGameDetour(*c, c->charActorInitHook, method) || !c->flagEnabled.load(std::memory_order_acquire) ||
+        !c->flagSyncHeroSkins.load(std::memory_order_acquire) || !c->engine.HeroSkins().HasActiveSkins() ||
+        !c->methodHooks->with_runtime) {
+        original(self, method);
+        return;
+    }
+
+    CharActorInitPayload payload{c, self, false, 0, {}};
+    static_cast<void>(c->methodHooks->with_runtime(c->methodHooks->user, lease.lease, PrepareCharActorInit, &payload));
+    original(self, method);
+    if (payload.restoreFields) {
+        static_cast<void>(
+            c->methodHooks->with_runtime(c->methodHooks->user, lease.lease, RestoreCharActorInit, &payload));
+    }
+}
+
+rt::Object* CABBIRD_CALL StoryGetRealHeroPathDetour(rt::Object* heroPath, bool isMale, bool* changed,
+                                                    const CabbirdMethodInfoV1* method) noexcept {
+    auto* c = g_active.load(std::memory_order_acquire);
+    if (!c) return nullptr;
+    const auto original = reinterpret_cast<GetRealHeroPathFn>(c->storyRealHeroPathHook.passthrough);
+    if (!original) return nullptr;
+
+    const MethodHookLease lease(c->methodHooks, c->storyRealHeroPathHook.info.handle);
+    if (!lease) return original(heroPath, isMale, changed, method);
+
+    auto* result = original(heroPath, isMale, changed, method);
+    if ((changed && *changed) || !CanRunGameDetour(*c, c->storyRealHeroPathHook, method) ||
+        !c->flagEnabled.load(std::memory_order_acquire) || !c->flagSyncHeroSkins.load(std::memory_order_acquire) ||
+        !c->engine.HeroSkins().HasActiveSkins() || !c->methodHooks->with_runtime) {
+        return result;
+    }
+
+    rt::Object* targetStr = result ? result : heroPath;
+    if (!targetStr) return result;
+    PathRewritePayload payload{c, targetStr, nullptr};
+    if (Succeeded(c->methodHooks->with_runtime(c->methodHooks->user, lease.lease, RewritePathRuntime, &payload)) &&
+        payload.replacementPathObj) {
+        if (changed) *changed = true;
+        return payload.replacementPathObj;
+    }
+    return result;
+}
+
+rt::Object* CABBIRD_CALL StoryResMgrLoadResDetour(rt::Object* path, rt::Object** goRef, rt::Object* parent,
+                                                  const CabbirdMethodInfoV1* method) noexcept {
+    auto* c = g_active.load(std::memory_order_acquire);
+    if (!c) return nullptr;
+    const auto original = reinterpret_cast<LoadResOutFn>(c->storyResMgrLoadHook.passthrough);
+    if (!original) return nullptr;
+
+    const MethodHookLease lease(c->methodHooks, c->storyResMgrLoadHook.info.handle);
+    if (!lease) return original(path, goRef, parent, method);
+
+    if (!path || !CanRunGameDetour(*c, c->storyResMgrLoadHook, method) ||
+        !c->flagEnabled.load(std::memory_order_acquire) || !c->flagSyncHeroSkins.load(std::memory_order_acquire) ||
+        !c->engine.HeroSkins().HasActiveSkins() || !c->methodHooks->with_runtime) {
+        return original(path, goRef, parent, method);
+    }
+
+    PathRewritePayload payload{c, path, nullptr};
+    static_cast<void>(c->methodHooks->with_runtime(c->methodHooks->user, lease.lease, RewritePathRuntime, &payload));
+    return original(payload.replacementPathObj ? payload.replacementPathObj : path, goRef, parent, method);
+}
+
+void CABBIRD_CALL DormCharActorInitDetour(rt::Object* self, const CabbirdMethodInfoV1* method) noexcept {
+    auto* c = g_active.load(std::memory_order_acquire);
+    if (!c) return;
+    const auto original = reinterpret_cast<VoidInstanceFn>(c->dormCharActorInitHook.passthrough);
+    if (!original) return;
+
+    const MethodHookLease lease(c->methodHooks, c->dormCharActorInitHook.info.handle);
+    if (!lease) {
+        original(self, method);
+        return;
+    }
+
+    if (!CanRunGameDetour(*c, c->dormCharActorInitHook, method) || !c->flagEnabled.load(std::memory_order_acquire) ||
+        !c->flagSyncHeroSkins.load(std::memory_order_acquire) || !c->flagIncludeDorm.load(std::memory_order_acquire) ||
+        !c->engine.HeroSkins().HasActiveSkins() || !c->methodHooks->with_runtime) {
+        original(self, method);
+        return;
+    }
+
+    ActorSwapPayload payload{c, self, OutfitEngine::kDormCharActor, false, false, false, 0, {}};
+    static_cast<void>(c->methodHooks->with_runtime(c->methodHooks->user, lease.lease, PrepareActorLoad, &payload));
+    original(self, method);
+    if (payload.swappedUnit || payload.swappedPath) {
+        static_cast<void>(c->methodHooks->with_runtime(c->methodHooks->user, lease.lease, RestoreActorLoad, &payload));
+    }
+}
+
+rt::Object* CABBIRD_CALL DormGetRealHeroPathDetour(rt::Object* heroPath, bool isMale, bool* changed,
+                                                   const CabbirdMethodInfoV1* method) noexcept {
+    auto* c = g_active.load(std::memory_order_acquire);
+    if (!c) return nullptr;
+    const auto original = reinterpret_cast<GetRealHeroPathFn>(c->dormRealHeroPathHook.passthrough);
+    if (!original) return nullptr;
+
+    const MethodHookLease lease(c->methodHooks, c->dormRealHeroPathHook.info.handle);
+    if (!lease) return original(heroPath, isMale, changed, method);
+
+    auto* result = original(heroPath, isMale, changed, method);
+    if ((changed && *changed) || !CanRunGameDetour(*c, c->dormRealHeroPathHook, method) ||
+        !c->flagEnabled.load(std::memory_order_acquire) || !c->flagSyncHeroSkins.load(std::memory_order_acquire) ||
+        !c->flagIncludeDorm.load(std::memory_order_acquire) || !c->engine.HeroSkins().HasActiveSkins() ||
+        !c->methodHooks->with_runtime) {
+        return result;
+    }
+
+    rt::Object* targetStr = result ? result : heroPath;
+    if (!targetStr) return result;
+    PathRewritePayload payload{c, targetStr, nullptr};
+    if (Succeeded(c->methodHooks->with_runtime(c->methodHooks->user, lease.lease, RewritePathRuntime, &payload)) &&
+        payload.replacementPathObj) {
+        if (changed) *changed = true;
+        return payload.replacementPathObj;
+    }
+    return result;
+}
+
+rt::Object* CABBIRD_CALL DormResMgrLoadResDetour(rt::Object* path, rt::Object** goRef, rt::Object* parent,
+                                                 const CabbirdMethodInfoV1* method) noexcept {
+    auto* c = g_active.load(std::memory_order_acquire);
+    if (!c) return nullptr;
+    const auto original = reinterpret_cast<LoadResOutFn>(c->dormResMgrLoadHook.passthrough);
+    if (!original) return nullptr;
+
+    const MethodHookLease lease(c->methodHooks, c->dormResMgrLoadHook.info.handle);
+    if (!lease) return original(path, goRef, parent, method);
+
+    if (!path || !CanRunGameDetour(*c, c->dormResMgrLoadHook, method) ||
+        !c->flagEnabled.load(std::memory_order_acquire) || !c->flagSyncHeroSkins.load(std::memory_order_acquire) ||
+        !c->flagIncludeDorm.load(std::memory_order_acquire) || !c->engine.HeroSkins().HasActiveSkins() ||
+        !c->methodHooks->with_runtime) {
+        return original(path, goRef, parent, method);
+    }
+
+    PathRewritePayload payload{c, path, nullptr};
+    static_cast<void>(c->methodHooks->with_runtime(c->methodHooks->user, lease.lease, RewritePathRuntime, &payload));
+    return original(payload.replacementPathObj ? payload.replacementPathObj : path, goRef, parent, method);
+}
+
+rt::Object* CABBIRD_CALL NpcDataGetModePathDetour(rt::Object* self, const CabbirdMethodInfoV1* method) noexcept {
+    auto* c = g_active.load(std::memory_order_acquire);
+    if (!c) return nullptr;
+    const auto original = reinterpret_cast<StringInstanceFn>(c->npcDataModePathHook.passthrough);
+    if (!original) return nullptr;
+
+    const MethodHookLease lease(c->methodHooks, c->npcDataModePathHook.info.handle);
+    if (!lease) return original(self, method);
+
+    auto* result = original(self, method);
+    if (!result || !CanRunGameDetour(*c, c->npcDataModePathHook, method) ||
+        !c->flagEnabled.load(std::memory_order_acquire) || !c->flagSyncHeroSkins.load(std::memory_order_acquire) ||
+        !c->flagSyncWorldNpcs.load(std::memory_order_acquire) || !c->engine.HeroSkins().HasActiveSkins() ||
+        !c->methodHooks->with_runtime) {
+        return result;
+    }
+
+    PathRewritePayload payload{c, result, nullptr};
+    if (Succeeded(c->methodHooks->with_runtime(c->methodHooks->user, lease.lease, RewritePathRuntime, &payload)) &&
+        payload.replacementPathObj) {
+        return payload.replacementPathObj;
+    }
+    return result;
+}
+
+// ============================================================================
+// Method hook management
+// ============================================================================
 
 void ReleaseHookSlot(const CabbirdUnityMethodHookServiceV1* hooks, MethodHookSlot& slot) noexcept {
     if (hooks && hooks->release && slot.info.handle.id != 0u) {
@@ -169,15 +773,41 @@ void ReleaseHookSlot(const CabbirdUnityMethodHookServiceV1* hooks, MethodHookSlo
 }
 
 void ReleaseMethodHooks(Context& c) noexcept {
-    ReleaseHookSlot(c.methodHooks, c.tryCreateHook);
+    ReleaseHookSlot(c.methodHooks, c.npcDataModePathHook);
+    ReleaseHookSlot(c.methodHooks, c.dormResMgrLoadHook);
+    ReleaseHookSlot(c.methodHooks, c.dormRealHeroPathHook);
+    ReleaseHookSlot(c.methodHooks, c.dormCharActorInitHook);
+    ReleaseHookSlot(c.methodHooks, c.storyResMgrLoadHook);
+    ReleaseHookSlot(c.methodHooks, c.storyRealHeroPathHook);
+    ReleaseHookSlot(c.methodHooks, c.charActorInitHook);
+    ReleaseHookSlot(c.methodHooks, c.charActorAutoLoadHook);
+    ReleaseHookSlot(c.methodHooks, c.resUnitLoadHook);
     ReleaseHookSlot(c.methodHooks, c.setMainPlayerHook);
+    ReleaseHookSlot(c.methodHooks, c.tryCreateHook);
 }
 
-void SyncOneHook(Context& c, const CabbirdIl2CppApiV2& api, MethodHookSlot& slot, bool wantHook,
-                 std::string_view typeName, std::string_view methodName, std::string_view paramType, void* detour,
-                 std::string_view label) noexcept {
+bool MatchParamSpec(std::string_view actualType, std::string_view spec) noexcept {
+    if (spec.starts_with('~')) {
+        std::string_view rest = spec.substr(1u);
+        while (!rest.empty()) {
+            const auto bar = rest.find('|');
+            const auto token = (bar == std::string_view::npos) ? rest : rest.substr(0u, bar);
+            if (!token.empty() && actualType.find(token) == std::string_view::npos) return false;
+            if (bar == std::string_view::npos) break;
+            rest = rest.substr(bar + 1u);
+        }
+        return true;
+    }
+    return actualType == spec;
+}
+
+void SyncOneHookAuto(Context& c, const CabbirdIl2CppApiV2& api, MethodHookSlot& slot, bool wantHook,
+                     bool needsWithRuntime, std::uint32_t methodKind, std::string_view typeName,
+                     std::string_view methodName, std::string_view expectedRetType,
+                     std::initializer_list<std::string_view> paramSpecs, void* detour,
+                     std::string_view label) noexcept {
     if (!c.methodHooks || !c.methodHooks->create || !c.methodHooks->release || !c.methodHooks->begin_callback ||
-        !c.methodHooks->end_callback) {
+        !c.methodHooks->end_callback || (needsWithRuntime && !c.methodHooks->with_runtime)) {
         return;
     }
     if (!wantHook) {
@@ -190,7 +820,7 @@ void SyncOneHook(Context& c, const CabbirdIl2CppApiV2& api, MethodHookSlot& slot
             !Succeeded(c.methodHooks->refresh(c.methodHooks->user, slot.info.handle))) {
             ReleaseHookSlot(c.methodHooks, slot);
             slot.attempted = true;
-            LogWarningOnce(c, "StoryController hook dispatch ownership changed; continuing with frame polling");
+            LogWarningOnce(c, "A method hook dispatch owner changed; keeping remaining hooks active");
         }
         return;
     }
@@ -199,28 +829,65 @@ void SyncOneHook(Context& c, const CabbirdIl2CppApiV2& api, MethodHookSlot& slot
 
     try {
         rt::Runtime r(api);
-        const rt::MethodInfo* method{};
-        if (paramType.empty()) {
-            method = r.TryMethod(typeName, methodName, "System.Void", {}, false);
-        } else {
-            method = r.TryMethod(typeName, methodName, "System.Void", {paramType}, false);
-        }
-        if (!method) return;
+        auto* cls = r.TryClass(typeName);
+        if (!cls) return;
 
-        const CabbirdStringViewV1 paramView = StringView(paramType);
+        const bool wantStatic = (methodKind == CABBIRD_UNITY_METHOD_V1_STATIC);
+        const rt::MethodInfo* selected{};
+        std::string actualRetType;
+        std::vector<std::string> actualParamTypes;
+
+        void* iter{};
+        while (const auto* m = api.v1.il2cpp_class_get_methods(cls, &iter)) {
+            const char* actualName = api.v1.il2cpp_method_get_name(m);
+            if (!actualName || methodName != actualName) continue;
+            if (api.v1.il2cpp_method_get_param_count(m) != paramSpecs.size()) continue;
+            std::uint32_t impl{};
+            const bool isStatic = (api.v1.il2cpp_method_get_flags(m, &impl) & 0x10u) != 0u;
+            if (isStatic != wantStatic) continue;
+
+            const std::string retName = r.TypeName(api.v1.il2cpp_method_get_return_type(m));
+            if (!MatchParamSpec(retName, expectedRetType)) continue;
+
+            std::vector<std::string> params;
+            params.reserve(paramSpecs.size());
+            bool match = true;
+            std::uint32_t idx = 0u;
+            for (const auto spec : paramSpecs) {
+                const std::string pName = r.TypeName(api.v1.il2cpp_method_get_param(m, idx++));
+                if (!MatchParamSpec(pName, spec)) {
+                    match = false;
+                    break;
+                }
+                params.push_back(pName);
+            }
+            if (!match) continue;
+            if (selected != nullptr) return; // Ambiguous overload; abort safely.
+            selected = m;
+            actualRetType = retName;
+            actualParamTypes = std::move(params);
+        }
+        if (!selected) return;
+
+        std::vector<CabbirdStringViewV1> paramViews;
+        paramViews.reserve(actualParamTypes.size());
+        for (const auto& p : actualParamTypes) {
+            paramViews.push_back(StringView(p));
+        }
+
         CabbirdUnityMethodHookRequestV1 req{sizeof(req)};
         req.method = {sizeof(req.method),
-                      CABBIRD_UNITY_METHOD_V1_INSTANCE,
+                      methodKind,
                       StringView("GameAssembly.dll"),
                       StringView(typeName),
                       StringView(methodName),
-                      StringView("System.Void"),
-                      paramType.empty() ? nullptr : &paramView,
-                      paramType.empty() ? 0u : 1u};
+                      StringView(actualRetType),
+                      paramViews.empty() ? nullptr : paramViews.data(),
+                      paramViews.size()};
         req.detour = detour;
         req.passthrough = &slot.passthrough;
         req.label = StringView(label);
-        slot.method = method;
+        slot.method = selected;
 
         const auto status = c.methodHooks->create(c.methodHooks->user, &req, &slot.info);
         if (!Succeeded(status) || slot.info.handle.id == 0u || slot.passthrough == 0u) {
@@ -235,14 +902,73 @@ void SyncOneHook(Context& c, const CabbirdIl2CppApiV2& api, MethodHookSlot& slot
     }
 }
 
-void SyncMethodHooks(Context& c, const CabbirdIl2CppApiV2& api, const Settings& settings) noexcept {
-    const bool wantHook = settings.enabled != 0 && settings.useMethodHook != 0;
-    SyncOneHook(c, api, c.tryCreateHook, wantHook, OutfitEngine::kStoryCtrl, "TryCreateMainPlayer", {},
-                reinterpret_cast<void*>(&TryCreateMainPlayerDetour),
-                "io.github.yufermion.skin-unified.try-create-main-player");
-    SyncOneHook(c, api, c.setMainPlayerHook, wantHook, OutfitEngine::kStoryCtrl, "SetMainPlayer",
-                OutfitEngine::kUnityGameObject, reinterpret_cast<void*>(&SetMainPlayerDetour),
-                "io.github.yufermion.skin-unified.set-main-player");
+void SyncMethodHooks(Context& c, const CabbirdIl2CppApiV2& api, const Settings& settings,
+                     std::uint32_t& outHeroAttached, std::uint32_t& outHeroDesired) noexcept {
+    const bool wantProtagHooks = settings.enabled != 0 && settings.useMethodHook != 0;
+    SyncOneHookAuto(c, api, c.tryCreateHook, wantProtagHooks, false, CABBIRD_UNITY_METHOD_V1_INSTANCE,
+                    OutfitEngine::kStoryCtrl, "TryCreateMainPlayer", "System.Void", {},
+                    reinterpret_cast<void*>(&TryCreateMainPlayerDetour),
+                    "io.github.yufermion.skin-unified.try-create-main-player");
+    SyncOneHookAuto(c, api, c.setMainPlayerHook, wantProtagHooks, false, CABBIRD_UNITY_METHOD_V1_INSTANCE,
+                    OutfitEngine::kStoryCtrl, "SetMainPlayer", "System.Void", {OutfitEngine::kUnityGameObject},
+                    reinterpret_cast<void*>(&SetMainPlayerDetour),
+                    "io.github.yufermion.skin-unified.set-main-player");
+
+    const bool wantStoryCompanions = settings.enabled != 0 && settings.syncHeroSkins != 0;
+    const bool wantDormCompanions = wantStoryCompanions && settings.includeDormStory != 0;
+    const bool wantWorldNpcs = wantStoryCompanions && settings.syncWorldHeroNpcs != 0;
+
+    SyncOneHookAuto(c, api, c.resUnitLoadHook, wantStoryCompanions, true, CABBIRD_UNITY_METHOD_V1_INSTANCE,
+                    OutfitEngine::kStoryResUnit, "Load", "System.Void", {"~Action|StoryResUnit"},
+                    reinterpret_cast<void*>(&StoryResUnitLoadDetour),
+                    "io.github.yufermion.skin-unified.res-unit-load");
+    SyncOneHookAuto(c, api, c.charActorAutoLoadHook, wantStoryCompanions, true, CABBIRD_UNITY_METHOD_V1_INSTANCE,
+                    OutfitEngine::kCharActor, "AutoLoadAssetReferernce", "System.Void", {},
+                    reinterpret_cast<void*>(&CharActorAutoLoadDetour),
+                    "io.github.yufermion.skin-unified.char-actor-autoload");
+    SyncOneHookAuto(c, api, c.charActorInitHook, wantStoryCompanions, true, CABBIRD_UNITY_METHOD_V1_INSTANCE,
+                    OutfitEngine::kCharActor, "Init", "System.Void", {},
+                    reinterpret_cast<void*>(&CharActorInitDetour),
+                    "io.github.yufermion.skin-unified.char-actor-init");
+    SyncOneHookAuto(c, api, c.storyRealHeroPathHook, wantStoryCompanions, true, CABBIRD_UNITY_METHOD_V1_STATIC,
+                    OutfitEngine::kStoryRuntimeHelper, "GetRealHeroPath", "System.String",
+                    {"System.String", "System.Boolean", "System.Boolean&"},
+                    reinterpret_cast<void*>(&StoryGetRealHeroPathDetour),
+                    "io.github.yufermion.skin-unified.story-real-hero-path");
+    SyncOneHookAuto(c, api, c.storyResMgrLoadHook, wantStoryCompanions, true, CABBIRD_UNITY_METHOD_V1_STATIC,
+                    OutfitEngine::kStoryResMgr, "LoadRes", OutfitEngine::kUnityGameObject,
+                    {"System.String", "UnityEngine.GameObject&", "UnityEngine.Transform"},
+                    reinterpret_cast<void*>(&StoryResMgrLoadResDetour),
+                    "io.github.yufermion.skin-unified.story-res-mgr-load");
+
+    SyncOneHookAuto(c, api, c.dormCharActorInitHook, wantDormCompanions, true, CABBIRD_UNITY_METHOD_V1_INSTANCE,
+                    OutfitEngine::kDormCharActor, "Init", "System.Void", {},
+                    reinterpret_cast<void*>(&DormCharActorInitDetour),
+                    "io.github.yufermion.skin-unified.dorm-char-actor-init");
+    SyncOneHookAuto(c, api, c.dormRealHeroPathHook, wantDormCompanions, true, CABBIRD_UNITY_METHOD_V1_STATIC,
+                    OutfitEngine::kDormRuntimeHelper, "GetRealHeroPath", "System.String",
+                    {"System.String", "System.Boolean", "System.Boolean&"},
+                    reinterpret_cast<void*>(&DormGetRealHeroPathDetour),
+                    "io.github.yufermion.skin-unified.dorm-real-hero-path");
+    SyncOneHookAuto(c, api, c.dormResMgrLoadHook, wantDormCompanions, true, CABBIRD_UNITY_METHOD_V1_STATIC,
+                    OutfitEngine::kDormResMgr, "LoadRes", OutfitEngine::kUnityGameObject,
+                    {"System.String", "UnityEngine.GameObject&", "UnityEngine.Transform"},
+                    reinterpret_cast<void*>(&DormResMgrLoadResDetour),
+                    "io.github.yufermion.skin-unified.dorm-res-mgr-load");
+
+    SyncOneHookAuto(c, api, c.npcDataModePathHook, wantWorldNpcs, true, CABBIRD_UNITY_METHOD_V1_INSTANCE,
+                    OutfitEngine::kNpcData, "GetModePath", "System.String", {},
+                    reinterpret_cast<void*>(&NpcDataGetModePathDetour),
+                    "io.github.yufermion.skin-unified.npc-data-mode-path");
+
+    outHeroDesired = (wantStoryCompanions ? 5u : 0u) + (wantDormCompanions ? 3u : 0u) + (wantWorldNpcs ? 1u : 0u);
+    outHeroAttached = 0u;
+    const MethodHookSlot* heroSlots[] = {&c.resUnitLoadHook,       &c.charActorAutoLoadHook, &c.charActorInitHook,
+                                         &c.storyRealHeroPathHook, &c.storyResMgrLoadHook,   &c.dormCharActorInitHook,
+                                         &c.dormRealHeroPathHook,  &c.dormResMgrLoadHook,    &c.npcDataModePathHook};
+    for (const auto* s : heroSlots) {
+        if (s->info.handle.id != 0u) ++outHeroAttached;
+    }
 }
 
 struct TickPayload {
@@ -259,15 +985,18 @@ CabbirdStatusV1 CABBIRD_CALL RunGameTick(void* raw, const CabbirdIl2CppApiV2* ap
         if (!api || api->struct_size < sizeof(*api) || api->api_version != 2u) {
             return MakeStatus(CABBIRD_STATUS_V1_UNAVAILABLE);
         }
-        SyncMethodHooks(c, *api, payload.settings);
+
+        std::uint32_t heroHooksAttached{};
+        std::uint32_t heroHooksDesired{};
+        SyncMethodHooks(c, *api, payload.settings, heroHooksAttached, heroHooksDesired);
 
         const bool hooksAttached =
             (c.tryCreateHook.info.handle.id != 0u) || (c.setMainPlayerHook.info.handle.id != 0u);
 
         RuntimeSnapshot snapshot{};
         std::string warning;
-        c.engine.Tick(*api, payload.settings, payload.signalPending, payload.forceReapply, hooksAttached, snapshot,
-                      warning);
+        c.engine.Tick(*api, payload.settings, payload.signalPending, payload.forceReapply, hooksAttached,
+                      heroHooksAttached, heroHooksDesired, snapshot, warning);
         {
             std::scoped_lock lock(c.statusMutex);
             c.status = std::move(snapshot);
@@ -322,6 +1051,11 @@ CabbirdStatusV1 CABBIRD_CALL Load(const CabbirdHostApiV1* host, void** output) n
         }
 
         c->store.Bind(host, c->settings);
+        c->flagEnabled.store(c->settings.enabled != 0, std::memory_order_release);
+        c->flagSyncHeroSkins.store(c->settings.syncHeroSkins != 0, std::memory_order_release);
+        c->flagIncludeDorm.store(c->settings.includeDormStory != 0, std::memory_order_release);
+        c->flagSyncWorldNpcs.store(c->settings.syncWorldHeroNpcs != 0, std::memory_order_release);
+
         const auto reg = c->lifecycle->register_stop_cleanup(c->lifecycle->user, OnGameStopCleanup, c.get(),
                                                              &c->stopCleanup);
         if (!Succeeded(reg)) return reg;
@@ -340,10 +1074,10 @@ CabbirdStatusV1 CABBIRD_CALL Start(void* raw) noexcept {
         CabbirdWindowSpecV1 spec{sizeof(spec)};
         spec.id = StringView(plugin_metadata::id);
         spec.title = StringView(title);
-        spec.initial_width = 390.0f;
-        spec.initial_height = 360.0f;
-        spec.minimum_width = 320.0f;
-        spec.minimum_height = 280.0f;
+        spec.initial_width = 410.0f;
+        spec.initial_height = 460.0f;
+        spec.minimum_width = 330.0f;
+        spec.minimum_height = 320.0f;
         spec.default_open = 1;
         const auto status = c.windows->register_window(c.windows->user, &spec, &c.window);
         if (!Succeeded(status)) return status;
@@ -405,6 +1139,10 @@ void CABBIRD_CALL Update(void* raw, double) noexcept {
             std::scoped_lock lock(c.settingsMutex);
             settings = c.settings;
         }
+        c.flagEnabled.store(settings.enabled != 0, std::memory_order_release);
+        c.flagSyncHeroSkins.store(settings.syncHeroSkins != 0, std::memory_order_release);
+        c.flagIncludeDorm.store(settings.includeDormStory != 0, std::memory_order_release);
+        c.flagSyncWorldNpcs.store(settings.syncWorldHeroNpcs != 0, std::memory_order_release);
 
         TickPayload payload{};
         payload.context = &c;
@@ -446,11 +1184,22 @@ void CABBIRD_CALL Draw(void* raw, const CabbirdUiServiceV1* ui) noexcept {
 
             ui->checkbox(ui->user,
                          StringView(c.text.Label("settings.enabled",
-                                                 "Sync equipped outfit to story protagonist", "su.enabled")),
+                                                 "Sync equipped outfits to story cutscenes", "su.enabled")),
                          &c.settings.enabled);
 
             ui->separator(ui->user);
-            ui->text(ui->user, StringView(c.text.Text("settings.section_parts", "Synced outfit parts")));
+            ui->text(ui->user, StringView(c.text.Text("settings.section_companions", "Companion hero skins")));
+            ui->checkbox(ui->user,
+                         StringView(c.text.Label("settings.sync_hero_skins",
+                                                 "Sync equipped companion hero skins in story", "su.hero_skins")),
+                         &c.settings.syncHeroSkins);
+            ui->checkbox(ui->user,
+                         StringView(c.text.Label("settings.sync_world_hero_npcs",
+                                                 "Also sync companion skins for world quest NPCs", "su.world_npcs")),
+                         &c.settings.syncWorldHeroNpcs);
+
+            ui->separator(ui->user);
+            ui->text(ui->user, StringView(c.text.Text("settings.section_parts", "Protagonist outfit parts")));
             ui->checkbox(ui->user,
                          StringView(c.text.Label("settings.include_accessories",
                                                  "Include accessories (head / chest / back)", "su.acc")),
@@ -475,7 +1224,7 @@ void CABBIRD_CALL Draw(void* raw, const CabbirdUiServiceV1* ui) noexcept {
                                                  "Use instant StoryController hook (recommended)", "su.hook")),
                          &c.settings.useMethodHook);
 
-            if (ui->button(ui->user, StringView(c.text.Label("actions.reapply", "Re-apply outfit now", "su.reapply")),
+            if (ui->button(ui->user, StringView(c.text.Label("actions.reapply", "Re-apply outfits now", "su.reapply")),
                            0.0f, 0.0f) != 0) {
                 c.forceReapplyPending.store(true, std::memory_order_release);
             }
@@ -502,7 +1251,12 @@ void CABBIRD_CALL Draw(void* raw, const CabbirdUiServiceV1* ui) noexcept {
         const auto clothStr = std::to_string(snap.equippedClothId);
         const std::string_view clothArgs[]{clothStr};
         ui->text(ui->user,
-                 StringView(c.text.Format("status.equipped_cloth", "Equipped outfit ID: {0}", clothArgs)));
+                 StringView(c.text.Format("status.equipped_cloth", "Protagonist outfit ID: {0}", clothArgs)));
+
+        const auto heroSkinsStr = std::to_string(snap.equippedHeroSkinsCount);
+        const std::string_view heroSkinsArgs[]{heroSkinsStr};
+        ui->text(ui->user,
+                 StringView(c.text.Format("status.hero_skins_ready", "Equipped companion skins: {0}", heroSkinsArgs)));
 
         if (snap.storyActive) {
             const auto storyIdStr = std::to_string(snap.storyId);
@@ -529,13 +1283,35 @@ void CABBIRD_CALL Draw(void* raw, const CabbirdUiServiceV1* ui) noexcept {
 
         const auto syncStr = std::to_string(snap.totalSyncedCount);
         const std::string_view syncArgs[]{syncStr};
-        ui->text(ui->user, StringView(c.text.Format("status.sync_count", "Total synced: {0}", syncArgs)));
+        ui->text(ui->user, StringView(c.text.Format("status.sync_count", "Protagonist outfit syncs: {0}", syncArgs)));
+
+        const auto heroSwapStr = std::to_string(snap.totalHeroSkinSwaps);
+        const std::string_view heroSwapArgs[]{heroSwapStr};
+        ui->text(ui->user,
+                 StringView(c.text.Format("status.hero_sync_count", "Companion skin swaps: {0}", heroSwapArgs)));
+
+        if (!snap.lastHeroSwap.empty()) {
+            const std::string_view lastArgs[]{snap.lastHeroSwap};
+            ui->text(ui->user,
+                     StringView(c.text.Format("status.last_hero_swap", "Last companion swap: {0}", lastArgs)));
+        }
 
         if (snap.hooksAttached) {
             ui->text(ui->user, StringView(c.text.Text("status.hook_attached",
-                                                      "Trigger mode: Instant Hook + frame guard")));
+                                                      "Protagonist trigger: Instant Hook + frame guard")));
         } else {
-            ui->text(ui->user, StringView(c.text.Text("status.hook_polling", "Trigger mode: Frame polling")));
+            ui->text(ui->user, StringView(c.text.Text("status.hook_polling", "Protagonist trigger: Frame polling")));
+        }
+
+        if (snap.heroHooksDesired > 0u && snap.heroHooksAttached > 0u) {
+            const auto attachedStr = std::to_string(snap.heroHooksAttached);
+            const auto desiredStr = std::to_string(snap.heroHooksDesired);
+            const std::string_view hArgs[]{attachedStr, desiredStr};
+            ui->text(ui->user,
+                     StringView(c.text.Format("status.hero_hooks_active",
+                                              "Companion hooks: Active ({0}/{1})", hArgs)));
+        } else {
+            ui->text(ui->user, StringView(c.text.Text("status.hero_hooks_inactive", "Companion hooks: Inactive")));
         }
     } catch (...) {}
 }

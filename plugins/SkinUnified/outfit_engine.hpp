@@ -1,5 +1,6 @@
 #pragma once
 
+#include "hero_skin_registry.hpp"
 #include "il2cpp_runtime.hpp"
 #include "settings.hpp"
 
@@ -22,6 +23,11 @@ struct RuntimeSnapshot {
     std::uint32_t totalSyncedCount{};
     std::string storyClothPart;
     bool hooksAttached{};
+    std::uint32_t equippedHeroSkinsCount{};
+    std::uint32_t totalHeroSkinSwaps{};
+    std::uint32_t heroHooksAttached{};
+    std::uint32_t heroHooksDesired{};
+    std::string lastHeroSwap;
 };
 
 class OutfitEngine final {
@@ -42,12 +48,24 @@ public:
     static constexpr const char* kStorySection = "Lens.Gameplay.Story.StorySection";
     static constexpr const char* kStoryAvatar = "Lens.Gameplay.Story.StoryAvatar";
     static constexpr const char* kCharActor = "Lens.Gameplay.Story.CharacterActor";
+    static constexpr const char* kStoryActor = "Lens.Gameplay.Story.StoryActor";
+    static constexpr const char* kStoryRuntimeHelper = "Lens.Gameplay.Story.StoryRuntimeHelper";
+    static constexpr const char* kStoryResMgr = "Lens.Gameplay.Story.StoryResManager";
+    static constexpr const char* kStoryResUnit = "Lens.Gameplay.Story.ResStream.StoryResUnit";
+    static constexpr const char* kStoryResEntry = "Lens.Gameplay.Story.ResStream.StoryResEntry";
+    static constexpr const char* kCharResEntry = "Lens.Gameplay.Story.ResStream.CharacterResEntry";
+    static constexpr const char* kCharResUnit = "Lens.Gameplay.Story.ResStream.CharacterResUnit";
+    static constexpr const char* kMainPlayerResUnit = "Lens.Gameplay.Story.ResStream.MainPlayerResUnit";
     static constexpr const char* kDormMgr = "Lens.Gameplay.DormProcess.DormProcessManager";
     static constexpr const char* kDormCtrl = "Lens.Gameplay.DormProcess.DormProcessController";
     static constexpr const char* kDormCharActor = "Lens.Gameplay.DormProcess.DormProcessCharacterActor";
+    static constexpr const char* kDormRuntimeHelper = "Lens.Gameplay.DormProcess.DormProcessRuntimeHelper";
+    static constexpr const char* kDormResMgr = "Lens.Gameplay.DormProcess.DormProcessResManager";
+    static constexpr const char* kNpcData = "Lens.Gameplay.Modules.BigWorld.NpcData";
     static constexpr const char* kUnityObject = "UnityEngine.Object";
     static constexpr const char* kUnityComponent = "UnityEngine.Component";
     static constexpr const char* kUnityGameObject = "UnityEngine.GameObject";
+    static constexpr const char* kUnityScene = "UnityEngine.SceneManagement.Scene";
     static constexpr const char* kUnityTime = "UnityEngine.Time";
 
     static constexpr std::int32_t kHeroIdMale = 199001;
@@ -57,15 +75,24 @@ public:
     static constexpr double kRetryBackoffSec = 0.40;
     static constexpr std::int32_t kMaxRetriesPerTarget = 6;
 
+    [[nodiscard]] HeroSkinRegistry& HeroSkins() noexcept { return heroSkins_; }
+    [[nodiscard]] const HeroSkinRegistry& HeroSkins() const noexcept { return heroSkins_; }
+
     void Tick(const CabbirdIl2CppApiV2& api, const Settings& settings, bool signalPending, bool forceReapply,
-              bool hooksAttached, RuntimeSnapshot& outSnapshot, std::string& outWarning) {
+              bool hooksAttached, std::uint32_t heroHooksAttached, std::uint32_t heroHooksDesired,
+              RuntimeSnapshot& outSnapshot, std::string& outWarning) {
         rt::Runtime r(api, &cache_);
         RuntimeSnapshot snap{};
         snap.hooksAttached = hooksAttached;
+        snap.heroHooksAttached = heroHooksAttached;
+        snap.heroHooksDesired = heroHooksDesired;
         snap.totalSyncedCount = totalSyncedCount_;
+        snap.totalHeroSkinSwaps = heroSkins_.TotalSwaps();
+        snap.lastHeroSwap = heroSkins_.LastSwapSummary();
 
         if (!WorldReady(r)) {
             ClearTracking();
+            heroSkins_.Clear();
             outSnapshot = snap;
             return;
         }
@@ -74,6 +101,7 @@ public:
         const double now = ReadRealtime(r);
         if (now < lastTickTime_) {
             ClearTracking();
+            heroSkins_.Clear();
         }
         lastTickTime_ = now;
 
@@ -93,7 +121,7 @@ public:
             snap.storyId = ReadStoryId(r, storyMgr);
         }
 
-        // Throttle idle scans to keep overhead near zero outside cutscenes.
+        // Throttle idle scans to keep overhead near zero outside cutscenes, while keeping companion skin map fresh.
         const bool anyStory = storyActive || dormActive;
         if (!anyStory) {
             if (!appliedTargets_.empty() || !pendingNoCtrlSince_.empty()) {
@@ -101,6 +129,7 @@ public:
             }
             if (!forceReapply && !signalPending && (now - lastIdleSelfRead_) < 0.5) {
                 snap.equippedClothId = lastKnownClothId_;
+                snap.equippedHeroSkinsCount = heroSkins_.ActiveSkinCount();
                 outSnapshot = snap;
                 return;
             }
@@ -110,7 +139,11 @@ public:
             if (selfData) {
                 lastKnownClothId_ = ReadClothId(r, selfData);
             }
+            if (settings.enabled && settings.syncHeroSkins) {
+                heroSkins_.Refresh(r, forceReapply);
+            }
             snap.equippedClothId = lastKnownClothId_;
+            snap.equippedHeroSkinsCount = heroSkins_.ActiveSkinCount();
             outSnapshot = snap;
             return;
         }
@@ -118,6 +151,13 @@ public:
         const bool settingsChanged = !hasLastSettings_ || !(settings == lastSettings_);
         lastSettings_ = settings;
         hasLastSettings_ = true;
+
+        if (settings.enabled && settings.syncHeroSkins &&
+            (forceReapply || settingsChanged || !heroSkins_.HasActiveSkins() || (now - lastHeroScanTime_) >= 1.5)) {
+            lastHeroScanTime_ = now;
+            heroSkins_.Refresh(r, forceReapply);
+        }
+        snap.equippedHeroSkinsCount = heroSkins_.ActiveSkinCount();
 
         // During story: run immediately on hook signal, force button, settings change, or first-time detection;
         // otherwise re-scan periodically to catch newly spawned actors or post-load blendshape rebinding.
@@ -179,16 +219,21 @@ public:
         }
         snap.storyClothPart = lastStoryClothPart_;
         snap.totalSyncedCount = totalSyncedCount_;
+        snap.equippedHeroSkinsCount = heroSkins_.ActiveSkinCount();
+        snap.totalHeroSkinSwaps = heroSkins_.TotalSwaps();
+        snap.lastHeroSwap = heroSkins_.LastSwapSummary();
         outSnapshot = snap;
     }
 
     void CleanupGame(const CabbirdIl2CppApiV2&) noexcept {
         ClearTracking();
+        heroSkins_.Clear();
         ResetEnums();
         cache_.Clear();
         lastTickTime_ = -1.0;
         lastActiveScanTime_ = -10.0;
         lastIdleSelfRead_ = -10.0;
+        lastHeroScanTime_ = -10.0;
         lastKnownClothId_ = 0;
         lastTargetCount_ = 0;
         lastStoryClothPart_.clear();
@@ -1178,6 +1223,7 @@ private:
     }
 
     rt::Cache cache_;
+    HeroSkinRegistry heroSkins_;
     std::unordered_map<std::int32_t, AppliedTargetState> appliedTargets_;
     std::unordered_map<std::int32_t, double> pendingNoCtrlSince_;
 
@@ -1197,6 +1243,7 @@ private:
     double lastTickTime_{-1.0};
     double lastActiveScanTime_{-10.0};
     double lastIdleSelfRead_{-10.0};
+    double lastHeroScanTime_{-10.0};
     std::int32_t lastKnownClothId_{};
     std::int32_t lastTargetCount_{};
     std::uint32_t totalSyncedCount_{};
