@@ -174,8 +174,8 @@ void ReleaseMethodHooks(Context& c) noexcept {
 }
 
 void SyncOneHook(Context& c, const CabbirdIl2CppApiV2& api, MethodHookSlot& slot, bool wantHook,
-                 std::string_view typeName, std::string_view methodName, const CabbirdStringViewV1* paramTypes,
-                 std::size_t paramCount, void* detour, std::string_view label) noexcept {
+                 std::string_view typeName, std::string_view methodName, std::string_view paramType, void* detour,
+                 std::string_view label) noexcept {
     if (!c.methodHooks || !c.methodHooks->create || !c.methodHooks->release || !c.methodHooks->begin_callback ||
         !c.methodHooks->end_callback) {
         return;
@@ -200,18 +200,23 @@ void SyncOneHook(Context& c, const CabbirdIl2CppApiV2& api, MethodHookSlot& slot
     try {
         rt::Runtime r(api);
         const rt::MethodInfo* method{};
-        if (paramCount == 0u) {
+        if (paramType.empty()) {
             method = r.TryMethod(typeName, methodName, "System.Void", {}, false);
         } else {
-            method = r.TryMethod(typeName, methodName, "System.Void",
-                                 {std::string_view(paramTypes[0].data, paramTypes[0].length)}, false);
+            method = r.TryMethod(typeName, methodName, "System.Void", {paramType}, false);
         }
         if (!method) return;
 
+        const CabbirdStringViewV1 paramView = StringView(paramType);
         CabbirdUnityMethodHookRequestV1 req{sizeof(req)};
-        req.method = {sizeof(req.method), CABBIRD_UNITY_METHOD_V1_INSTANCE, StringView("GameAssembly.dll"),
-                      StringView(typeName), StringView(methodName), StringView("System.Void"), paramTypes,
-                      paramCount};
+        req.method = {sizeof(req.method),
+                      CABBIRD_UNITY_METHOD_V1_INSTANCE,
+                      StringView("GameAssembly.dll"),
+                      StringView(typeName),
+                      StringView(methodName),
+                      StringView("System.Void"),
+                      paramType.empty() ? nullptr : &paramView,
+                      paramType.empty() ? 0u : 1u};
         req.detour = detour;
         req.passthrough = &slot.passthrough;
         req.label = StringView(label);
@@ -232,12 +237,12 @@ void SyncOneHook(Context& c, const CabbirdIl2CppApiV2& api, MethodHookSlot& slot
 
 void SyncMethodHooks(Context& c, const CabbirdIl2CppApiV2& api, const Settings& settings) noexcept {
     const bool wantHook = settings.enabled != 0 && settings.useMethodHook != 0;
-    SyncOneHook(c, api, c.tryCreateHook, wantHook, OutfitEngine::kStoryCtrl, "TryCreateMainPlayer", nullptr, 0u,
+    SyncOneHook(c, api, c.tryCreateHook, wantHook, OutfitEngine::kStoryCtrl, "TryCreateMainPlayer", {},
                 reinterpret_cast<void*>(&TryCreateMainPlayerDetour),
                 "io.github.yufermion.skin-unified.try-create-main-player");
-    const CabbirdStringViewV1 setMainParams[]{StringView(OutfitEngine::kUnityGameObject)};
-    SyncOneHook(c, api, c.setMainPlayerHook, wantHook, OutfitEngine::kStoryCtrl, "SetMainPlayer", setMainParams, 1u,
-                reinterpret_cast<void*>(&SetMainPlayerDetour), "io.github.yufermion.skin-unified.set-main-player");
+    SyncOneHook(c, api, c.setMainPlayerHook, wantHook, OutfitEngine::kStoryCtrl, "SetMainPlayer",
+                OutfitEngine::kUnityGameObject, reinterpret_cast<void*>(&SetMainPlayerDetour),
+                "io.github.yufermion.skin-unified.set-main-player");
 }
 
 struct TickPayload {
