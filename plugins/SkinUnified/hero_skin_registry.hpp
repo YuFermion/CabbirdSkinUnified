@@ -91,6 +91,18 @@ public:
         return lastSwapSummary_;
     }
 
+    [[nodiscard]] std::vector<std::string> ActiveSkinStems() const {
+        std::vector<std::string> stems;
+        try {
+            std::scoped_lock lock(tableMutex_);
+            stems.reserve(overrides_.size());
+            for (const auto& ov : overrides_) {
+                if (!ov.primarySkinStem.empty()) stems.push_back(ov.primarySkinStem);
+            }
+        } catch (...) {}
+        return stems;
+    }
+
     void RecordSwap(std::int32_t heroId, std::int32_t skinUnitId, std::string_view stem,
                     std::string_view hook = {}, std::int32_t defaultUnitId = 0, std::string_view origPath = {},
                     std::string_view newPath = {}, std::string_view note = {}) noexcept {

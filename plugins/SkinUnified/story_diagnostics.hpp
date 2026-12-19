@@ -35,10 +35,16 @@ constexpr const char* kPathResolver = "Lens.Gameplay.Story.Identity.PathResolver
 constexpr const char* kDormMgr = "Lens.Gameplay.DormProcess.DormProcessManager";
 constexpr const char* kBiologyAvatar = "Lens.Gameplay.Managers.CostumeChangeManager.BiologyAvatar";
 constexpr const char* kAvatarPart = "Lens.Gameplay.Managers.CostumeChangeManager.AvatarPart";
+constexpr const char* kMeshData = "Lens.Gameplay.Managers.CostumeChangeManager.MeshData";
+constexpr const char* kBoneData = "Lens.Gameplay.Managers.CostumeChangeManager.BoneData";
+constexpr const char* kLodLv = "Lens.Gameplay.Managers.CostumeChangeManager.PartAsset.LodLv";
 constexpr const char* kRendererData = "Lens.Gameplay.Managers.CostumeChangeManager.RendererData";
 constexpr const char* kMc2Part = "Lens.Gameplay.Managers.CostumeChangeManager.MagicaCloth2AvatarPart";
 constexpr const char* kMc2Data = "Lens.Gameplay.Managers.CostumeChangeManager.MagicaCloth2Data";
 constexpr const char* kMc2Asset = "Lens.Gameplay.Managers.CostumeChangeManager.MagicaCloth2Asset";
+constexpr const char* kAnimancerComp = "Lens.Framework.Animancer.AnimancerComponent";
+constexpr const char* kAnimancerLayer = "Lens.Framework.Animancer.AnimancerLayer";
+constexpr const char* kAnimancerState = "Lens.Framework.Animancer.AnimancerState";
 constexpr const char* kPlayableAnimator = "Lens.Gameplay.Modules.BigWorld.PlayableAnimator.PlayableAnimator";
 constexpr const char* kModelMgr = "Lens.Gameplay.Modules.BigWorld.ModelManager";
 constexpr const char* kMagicaCloth2 = "MagicaCloth2.MagicaCloth";
@@ -276,21 +282,247 @@ inline std::string PathSegsToStr(rt::Runtime& r, rt::Object* pathSegsArr) noexce
     }
 }
 
+struct Quat {
+    float x{};
+    float y{};
+    float z{};
+    float w{1.0f};
+};
+static_assert(sizeof(Quat) == 16);
+
 inline std::string FmtFloat(float v) {
     std::ostringstream os;
     os << std::fixed << std::setprecision(2) << v;
     return os.str();
 }
 
-inline std::string ReadVec3Str(rt::Runtime& r, rt::Object* boxedVec3) noexcept {
-    if (!boxedVec3) return "(?)";
+inline std::string FmtVec3(const rt::Vec3& v) {
+    return "(" + FmtFloat(v.x) + "," + FmtFloat(v.y) + "," + FmtFloat(v.z) + ")";
+}
+
+inline bool ReadVec3(rt::Runtime& r, rt::Object* boxedVec3, rt::Vec3& out) noexcept {
+    if (!boxedVec3) return false;
     try {
-        rt::Vec3 v{};
-        std::memcpy(&v, r.Payload(boxedVec3, sizeof(rt::Vec3)), sizeof(rt::Vec3));
-        return "(" + FmtFloat(v.x) + "," + FmtFloat(v.y) + "," + FmtFloat(v.z) + ")";
+        std::memcpy(&out, r.Payload(boxedVec3, sizeof(rt::Vec3)), sizeof(rt::Vec3));
+        return true;
     } catch (...) {
-        return "(?)";
+        return false;
     }
+}
+
+inline bool ReadQuat(rt::Runtime& r, rt::Object* boxedQuat, Quat& out) noexcept {
+    if (!boxedQuat) return false;
+    try {
+        std::memcpy(&out, r.Payload(boxedQuat, sizeof(Quat)), sizeof(Quat));
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+
+inline std::string ReadVec3Str(rt::Runtime& r, rt::Object* boxedVec3) noexcept {
+    rt::Vec3 v{};
+    return ReadVec3(r, boxedVec3, v) ? FmtVec3(v) : "(?)";
+}
+
+// Unity Quaternion.Euler applies Z, then X, then Y (q = qy * qx * qz).
+inline Quat EulerToQuatZXY(const rt::Vec3& deg) noexcept {
+    constexpr double kDeg2Rad = 3.14159265358979323846 / 180.0;
+    const double hx = deg.x * kDeg2Rad * 0.5;
+    const double hy = deg.y * kDeg2Rad * 0.5;
+    const double hz = deg.z * kDeg2Rad * 0.5;
+    const double cx = std::cos(hx), sx = std::sin(hx);
+    const double cy = std::cos(hy), sy = std::sin(hy);
+    const double cz = std::cos(hz), sz = std::sin(hz);
+    Quat q{};
+    q.w = static_cast<float>(cy * cx * cz + sy * sx * sz);
+    q.x = static_cast<float>(cy * sx * cz + sy * cx * sz);
+    q.y = static_cast<float>(sy * cx * cz - cy * sx * sz);
+    q.z = static_cast<float>(cy * cx * sz - sy * sx * cz);
+    return q;
+}
+
+inline float QuatAngleDeg(const Quat& a, const Quat& b) noexcept {
+    double dot = std::fabs(static_cast<double>(a.x) * b.x + static_cast<double>(a.y) * b.y +
+                           static_cast<double>(a.z) * b.z + static_cast<double>(a.w) * b.w);
+    if (dot > 1.0) dot = 1.0;
+    constexpr double kRad2Deg = 180.0 / 3.14159265358979323846;
+    return static_cast<float>(2.0 * std::acos(dot) * kRad2Deg);
+}
+
+inline float Vec3Dist(const rt::Vec3& a, const rt::Vec3& b) noexcept {
+    const double dx = static_cast<double>(a.x) - b.x;
+    const double dy = static_cast<double>(a.y) - b.y;
+    const double dz = static_cast<double>(a.z) - b.z;
+    return static_cast<float>(std::sqrt(dx * dx + dy * dy + dz * dz));
+}
+
+inline bool MatchesAnySkinStem(std::string_view goName, const std::vector<std::string>& stems) noexcept {
+    if (goName.empty() || stems.empty()) return false;
+    auto toLow = [](std::string_view sv) {
+        std::string out;
+        out.reserve(sv.size());
+        for (unsigned char ch : sv) out.push_back(static_cast<char>(std::tolower(ch)));
+        return out;
+    };
+    const auto cand = toLow(HeroSkinRegistry::ExtractStem(goName));
+    if (cand.empty()) return false;
+    for (const auto& s : stems) {
+        if (!s.empty() && cand == toLow(s)) return true;
+    }
+    return false;
+}
+
+inline void DumpAnimancerStates(rt::Runtime& r, rt::Object* animancer, std::ostringstream& out,
+                                const char* indent) noexcept {
+    if (!IsAlive(r, animancer)) return;
+    try {
+        const auto* mInit = r.TryMethod(kAnimancerComp, "get_IsPlayableInitialized", "System.Boolean");
+        if (mInit && !r.Value<bool>(r.Invoke(mInit, animancer))) {
+            out << indent << "animancerStates: not initialized\n";
+            return;
+        }
+        const auto* mLayers = r.TryMethod(kAnimancerComp, "get_Layers", "@ref");
+        if (!mLayers) return;
+        auto* layers = r.Invoke(mLayers, animancer);
+        if (!layers) return;
+        auto* lCls = r.ClassOf(layers);
+        const auto* mCount = r.TryMethod(lCls, "get_Count", "System.Int32");
+        const auto* mGetLayer = r.TryMethod(lCls, "get_Item", kAnimancerLayer, {"System.Int32"});
+        if (!mCount || !mGetLayer) return;
+        const auto layerCount = r.Value<std::int32_t>(r.Invoke(mCount, layers));
+
+        const auto* mLAdd = r.TryMethod(kAnimancerLayer, "get_IsAdditive", "System.Boolean");
+        const auto* mLW = r.TryMethod(kAnimancerLayer, "get_Weight", "System.Single");
+        const auto* mLCnt = r.TryMethod(kAnimancerLayer, "get_ChildCount", "System.Int32");
+        const auto* mLGet = r.TryMethod(kAnimancerLayer, "get_Item", kAnimancerState, {"System.Int32"});
+        const auto* mSClip = r.TryMethod(kAnimancerState, "get_Clip", "@ref");
+        const auto* mSW = r.TryMethod(kAnimancerState, "get_Weight", "System.Single");
+        const auto* mSPlay = r.TryMethod(kAnimancerState, "get_IsPlaying", "System.Boolean");
+        const auto* mSTime = r.TryMethod(kAnimancerState, "get_Time", "System.Single");
+
+        out << indent << "animancerLayers=" << layerCount << "\n";
+        const int maxLayers = layerCount < 8 ? layerCount : 8;
+        for (int i = 0; i < maxLayers; ++i) {
+            auto idx = i;
+            auto* layer = r.Invoke(mGetLayer, layers, {&idx});
+            if (!layer) continue;
+            const int isAdd = mLAdd ? (r.Value<bool>(r.Invoke(mLAdd, layer)) ? 1 : 0) : -1;
+            const float lw = mLW ? r.Value<float>(r.Invoke(mLW, layer)) : -1.0f;
+            const int cCnt = mLCnt ? r.Value<std::int32_t>(r.Invoke(mLCnt, layer)) : 0;
+            out << indent << "  L" << i << "(add=" << isAdd << ",w=" << FmtFloat(lw) << ",states=" << cCnt << "):";
+            const int maxStates = cCnt < 12 ? cCnt : 12;
+            int printed = 0;
+            for (int j = 0; j < maxStates; ++j) {
+                auto sIdx = j;
+                auto* st = mLGet ? r.Invoke(mLGet, layer, {&sIdx}) : nullptr;
+                if (!st) continue;
+                const float sw = mSW ? r.Value<float>(r.Invoke(mSW, st)) : 0.0f;
+                const int playing = mSPlay ? (r.Value<bool>(r.Invoke(mSPlay, st)) ? 1 : 0) : -1;
+                if (sw <= 0.001f && playing != 1) continue;
+                const float t = mSTime ? r.Value<float>(r.Invoke(mSTime, st)) : 0.0f;
+                auto* clip = mSClip ? r.Invoke(mSClip, st) : nullptr;
+                out << " \"" << ObjName(r, clip) << "\"(w=" << FmtFloat(sw) << ",t=" << FmtFloat(t)
+                    << ",p=" << playing << ")";
+                ++printed;
+            }
+            if (printed == 0) out << " <none active>";
+            out << "\n";
+        }
+    } catch (...) {}
+}
+
+inline void DumpBoneDiffs(rt::Runtime& r, rt::Object* bio, std::ostringstream& out, const char* indent) noexcept {
+    if (!IsAlive(r, bio)) return;
+    try {
+        const auto* getParts = r.TryMethod(kBiologyAvatar, "GetListPart", "@ref");
+        const auto* getBone = r.TryMethod(kBiologyAvatar, "GetBone", kUnityTransform, {"System.Int32"});
+        const auto* getMeshDatas = r.TryMethod(kAvatarPart, "get_meshDatas", "@ref");
+        auto* fPartType = r.TryField(kAvatarPart, "partType", "@enum32");
+        auto* fBones = r.TryField(kMeshData, "bones", "@ref");
+        auto* fHash = r.TryField(kBoneData, "boneHash", "System.Int32");
+        auto* fPos = r.TryField(kBoneData, "localPosition", "UnityEngine.Vector3");
+        auto* fRot = r.TryField(kBoneData, "localEulerAngles", "UnityEngine.Vector3");
+        auto* fScl = r.TryField(kBoneData, "localScale", "UnityEngine.Vector3");
+        const auto* mPos = r.TryMethod(kUnityTransform, "get_localPosition", "UnityEngine.Vector3");
+        const auto* mRotQ = r.TryMethod(kUnityTransform, "get_localRotation", "UnityEngine.Quaternion");
+        const auto* mRotE = r.TryMethod(kUnityTransform, "get_localEulerAngles", "UnityEngine.Vector3");
+        const auto* mScl = r.TryMethod(kUnityTransform, "get_localScale", "UnityEngine.Vector3");
+        if (!getParts || !getBone || !getMeshDatas || !fPartType || !fBones || !fHash || !fPos || !fRot || !fScl ||
+            !mPos || !mRotQ || !mRotE || !mScl) {
+            return;
+        }
+        auto* list = r.Invoke(getParts, bio);
+        if (!list) return;
+
+        for (auto* ap : r.Items(list, 32u)) {
+            if (!ap) continue;
+            const auto pType = r.Read<std::int32_t>(ap, fPartType);
+            // Inspect Hair (4) and Cloth (2) parts for bone-pose corruption vs bind pose.
+            if (pType != 4 && pType != 2) continue;
+            const auto pName = ReadStrField(r, ap, "partName");
+            auto* mds = r.Invoke(getMeshDatas, ap);
+            if (!mds) continue;
+
+            std::unordered_set<std::int32_t> checkedHashes;
+            int checked = 0, missing = 0, posDiffCnt = 0, rotDiffCnt = 0, sclDiffCnt = 0;
+            std::vector<std::string> diffLines;
+
+            for (auto* md : r.Items(mds, 16u)) {
+                if (!md) continue;
+                auto* bArr = r.Read<rt::Object*>(md, fBones);
+                if (!bArr) continue;
+                for (auto* bd : r.Items(bArr, 256u)) {
+                    if (!bd) continue;
+                    const auto bHash = r.Read<std::int32_t>(bd, fHash);
+                    if (!checkedHashes.insert(bHash).second) continue;
+                    ++checked;
+                    auto hArg = bHash;
+                    auto* tr = r.Invoke(getBone, bio, {&hArg});
+                    if (!IsAlive(r, tr)) {
+                        ++missing;
+                        if (diffLines.size() < 24u) {
+                            diffLines.push_back("MISSING \"" + ReadStrField(r, bd, "boneName") + "\"");
+                        }
+                        continue;
+                    }
+                    const auto bindPos = r.Read<rt::Vec3>(bd, fPos);
+                    const auto bindEuler = r.Read<rt::Vec3>(bd, fRot);
+                    const auto bindScl = r.Read<rt::Vec3>(bd, fScl);
+                    rt::Vec3 livePos{}, liveEuler{}, liveScl{};
+                    Quat liveQ{};
+                    if (!ReadVec3(r, r.Invoke(mPos, tr), livePos) || !ReadQuat(r, r.Invoke(mRotQ, tr), liveQ) ||
+                        !ReadVec3(r, r.Invoke(mRotE, tr), liveEuler) || !ReadVec3(r, r.Invoke(mScl, tr), liveScl)) {
+                        continue;
+                    }
+                    const float dPos = Vec3Dist(bindPos, livePos);
+                    const float dRot = QuatAngleDeg(EulerToQuatZXY(bindEuler), liveQ);
+                    const float dScl = Vec3Dist(bindScl, liveScl);
+                    const bool badPos = dPos > 0.002f;
+                    const bool badRot = dRot > 3.0f;
+                    const bool badScl = dScl > 0.02f;
+                    if (badPos) ++posDiffCnt;
+                    if (badRot) ++rotDiffCnt;
+                    if (badScl) ++sclDiffCnt;
+                    if ((badPos || badRot || badScl) && diffLines.size() < 24u) {
+                        std::ostringstream dl;
+                        dl << "\"" << ReadStrField(r, bd, "boneName") << "\" dP=" << FmtFloat(dPos)
+                           << " dR=" << FmtFloat(dRot) << "deg";
+                        if (badPos) dl << " pos:" << FmtVec3(bindPos) << "->" << FmtVec3(livePos);
+                        if (badRot) dl << " rot:" << FmtVec3(bindEuler) << "->" << FmtVec3(liveEuler);
+                        if (badScl) dl << " scl:" << FmtVec3(bindScl) << "->" << FmtVec3(liveScl);
+                        diffLines.push_back(dl.str());
+                    }
+                }
+            }
+            out << indent << "  boneDiff(type=" << pType << ",\"" << pName << "\"): checked=" << checked
+                << " missing=" << missing << " dPos=" << posDiffCnt << " dRot=" << rotDiffCnt
+                << " dScl=" << sclDiffCnt << "\n";
+            for (const auto& dl : diffLines) {
+                out << indent << "    " << dl << "\n";
+            }
+        }
+    } catch (...) {}
 }
 
 inline std::string DirectChildrenSummary(rt::Runtime& r, rt::Object* go, int limit = 20) noexcept {
@@ -680,6 +912,9 @@ inline void DumpBiologyAvatar(rt::Runtime& r, rt::Object* bio, std::int32_t root
             }
         } catch (...) {}
 
+        // BoneData vs live Transform diff for Hair & Cloth parts
+        DumpBoneDiffs(r, bio, out, indent);
+
         // headRoot direct children (to detect hair bone duplication / displacement)
         try {
             if (const auto* getHead = r.TryMethod(kBiologyAvatar, "get_headRoot", kUnityTransform)) {
@@ -741,7 +976,18 @@ inline void DumpHierarchyComponents(rt::Runtime& r, const std::vector<rt::Object
                 auto* go = CompGo(r, smr);
                 auto* mesh = mMesh ? r.Invoke(mMesh, smr) : nullptr;
                 int verts = (IsAlive(r, mesh) && mVerts) ? r.Value<std::int32_t>(r.Invoke(mVerts, mesh)) : -1;
-                int boneCnt = mBones ? CollectionCount(r, r.Invoke(mBones, smr)) : -1;
+                int boneCnt = -1;
+                int nullBones = 0;
+                if (mBones) {
+                    if (auto* bArr = r.Invoke(mBones, smr)) {
+                        boneCnt = CollectionCount(r, bArr);
+                        if (boneCnt > 0 && boneCnt <= 512) {
+                            for (auto* bObj : r.Items(bArr, 512u)) {
+                                if (!IsAlive(r, bObj)) ++nullBones;
+                            }
+                        }
+                    }
+                }
                 auto* rootB = mRootB ? r.Invoke(mRootB, smr) : nullptr;
                 int matCnt = -1;
                 std::string shader0 = "<none>";
@@ -758,8 +1004,9 @@ inline void DumpHierarchyComponents(rt::Runtime& r, const std::vector<rt::Object
                 }
                 out << indent << "  SMR path=\"" << RelPath(r, CompTransform(r, smr), rootTrId)
                     << "\" act=" << GoActiveStr(r, go) << " en=" << RendererEnabled(r, smr) << " mesh=\""
-                    << ObjName(r, mesh) << "\"(v=" << verts << ") bones=" << boneCnt << " rootB=\""
-                    << ObjName(r, rootB) << "\" mats=" << matCnt << " sh0=\"" << shader0 << "\"\n";
+                    << ObjName(r, mesh) << "\"(v=" << verts << ") bones=" << boneCnt;
+                if (nullBones > 0) out << "(null=" << nullBones << ")";
+                out << " rootB=\"" << ObjName(r, rootB) << "\" mats=" << matCnt << " sh0=\"" << shader0 << "\"\n";
             } catch (...) {}
         }
     } catch (...) {}
@@ -1317,6 +1564,7 @@ inline std::string BuildStoryDiagnosticsReport(rt::Runtime& r, const HeroSkinReg
                                 << " m_Anim=\"" << ObjName(r, mAnim) << "\"(en=" << BehaviourEnabled(r, mAnim)
                                 << ") animancer=\"" << ObjName(r, pAnim) << "\"(en=" << BehaviourEnabled(r, pAnim)
                                 << ")\n";
+                            DumpAnimancerStates(r, pAnim, out, "    ");
                         }
                     }
                 } catch (...) {}
@@ -1393,11 +1641,231 @@ inline std::string BuildStoryDiagnosticsReport(rt::Runtime& r, const HeroSkinReg
             }
         }
 
+        // [WorldSkinMatches] compare matching BigWorld/UI BiologyAvatars for active skin stems
+        try {
+            const auto stems = registry.ActiveSkinStems();
+            if (!stems.empty()) {
+                const auto* findAll = r.TryMethod(kUnityObject, "FindObjectsOfType", "UnityEngine.Object[]",
+                                                  {"System.Type", "System.Boolean"}, true);
+                auto* bioCls = r.TryClass(kBiologyAvatar);
+                if (findAll && bioCls) {
+                    bool incInactive = true;
+                    if (auto* arr = r.Invoke(findAll, nullptr, {r.SystemType(bioCls), &incInactive})) {
+                        std::vector<rt::Object*> worldMatches;
+                        for (auto* b : r.Items(arr, 256u)) {
+                            const auto id = InstId(r, b);
+                            if (id == 0 || seenBioIds.find(id) != seenBioIds.end()) continue;
+                            auto* bGo = CompGo(r, b);
+                            if (MatchesAnySkinStem(ObjName(r, bGo), stems)) {
+                                seenBioIds.insert(id);
+                                worldMatches.push_back(b);
+                            }
+                        }
+                        if (!worldMatches.empty()) {
+                            out << "[WorldSkinMatches] count=" << worldMatches.size() << "\n";
+                            int wi = 0;
+                            for (auto* b : worldMatches) {
+                                try {
+                                    auto* bGo = CompGo(r, b);
+                                    auto* bTr = CompTransform(r, b);
+                                    const auto bTrId = InstId(r, bTr);
+                                    out << "  --- WorldSkin[" << wi++ << "] go=\"" << ObjName(r, bGo) << "\" act="
+                                        << GoActiveStr(r, bGo) << " children=" << DirectChildrenSummary(r, bGo, 20)
+                                        << "\n";
+                                    DumpBiologyAvatar(r, b, bTrId, out, "    ");
+                                    std::vector<rt::Object*> roots;
+                                    if (IsAlive(r, bGo)) roots.push_back(bGo);
+                                    DumpHierarchyComponents(r, roots, bTrId, out, "    ");
+                                } catch (...) {}
+                            }
+                        }
+                    }
+                }
+            }
+        } catch (...) {}
+
         out << "=== End Diagnostics ===\n";
     } catch (...) {
         out << "\n[Diagnostics interrupted by exception]\n";
     }
     return out.str();
+}
+
+struct LiveExperimentState {
+    bool prevEnableMc2{};
+    bool prevBoostWeight{};
+    bool prevForceLod0{};
+};
+
+// Live runtime experiments for swapped companion skins during story cutscenes (Game thread only).
+inline void ApplyLiveDiagExperiments(rt::Runtime& r, const HeroSkinRegistry& registry, bool enableMc2,
+                                     bool boostWeight, bool forceLod0, LiveExperimentState& st) noexcept {
+    using namespace diag_detail;
+    try {
+        const bool anyActive = enableMc2 || boostWeight || forceLod0;
+        const bool anyTurningOff =
+            (!enableMc2 && st.prevEnableMc2) || (!boostWeight && st.prevBoostWeight) || (!forceLod0 && st.prevForceLod0);
+        if (!anyActive && !anyTurningOff) return;
+
+        const auto stems = registry.ActiveSkinStems();
+        if (stems.empty()) {
+            st = {enableMc2, boostWeight, forceLod0};
+            return;
+        }
+
+        rt::Object* storyMgr{};
+        if (const auto* m = r.TryMethod(kWorld, "get_StoryMgr", kStoryMgr, {}, true)) storyMgr = r.Invoke(m);
+        if (!storyMgr) {
+            st = {enableMc2, boostWeight, forceLod0};
+            return;
+        }
+        rt::Object* storyRoot{};
+        if (const auto* m = r.TryMethod(kStoryMgr, "get_StoryRoot", kUnityGameObject)) {
+            storyRoot = r.Invoke(m, storyMgr);
+        }
+        rt::Object* bplusTimeline{};
+        if (const auto* m = r.TryMethod(kStoryMgr, "get_Section", kStorySection)) {
+            if (auto* sec = r.Invoke(m, storyMgr); IsAlive(r, sec)) {
+                if (auto* f = r.TryField(kStorySection, "m_BPlusTimeline", kUnityGameObject)) {
+                    bplusTimeline = r.Read<rt::Object*>(sec, f);
+                }
+            }
+        }
+
+        std::unordered_set<std::int32_t> seenActors;
+        std::vector<rt::Object*> actors;
+        auto gather = [&](rt::Object* rootGo) {
+            for (auto* a : GetCompsInChildren(r, rootGo, kCharActor, 128u)) {
+                const auto id = InstId(r, a);
+                if (id != 0 && seenActors.insert(id).second) actors.push_back(a);
+            }
+        };
+        gather(storyRoot);
+        gather(bplusTimeline);
+
+        const auto lod0Val = r.TryEnum(kLodLv, "lod0");
+        const auto lodExtraVal = r.TryEnum(kLodLv, "extra");
+
+        for (auto* actor : actors) {
+            try {
+                if (auto* fMain = r.TryField(kCharActor, "isMainPlayer", "System.Boolean")) {
+                    if (r.Read<bool>(actor, fMain)) continue;
+                }
+                rt::Object* entityGo{};
+                if (auto* fEnt = r.TryField(kStoryActor, "m_entityGo", kUnityGameObject)) {
+                    entityGo = r.Read<rt::Object*>(actor, fEnt);
+                }
+                if (!IsAlive(r, entityGo) || !MatchesAnySkinStem(ObjName(r, entityGo), stems)) continue;
+
+                rt::Object* bio{};
+                if (const auto* getAv = r.TryMethod(kCharActor, "get_avatar", kStoryAvatar)) {
+                    if (auto* stAv = r.Invoke(getAv, actor)) {
+                        if (const auto* mBio = r.TryMethod(kStoryAvatar, "get_biologyAvatar", kBiologyAvatar)) {
+                            bio = r.Invoke(mBio, stAv);
+                        }
+                    }
+                }
+                if (!IsAlive(r, bio)) {
+                    auto bios = GetCompsInChildren(r, entityGo, kBiologyAvatar, 4u);
+                    if (!bios.empty()) bio = bios.front();
+                }
+                if (!IsAlive(r, bio)) continue;
+
+                // Experiment 1: Enable/Disable MagicaCloth2
+                const auto* mGetMc = r.TryMethod(kBiologyAvatar, "get_magicaClothActive", "System.Boolean");
+                const auto* mSetMc = r.TryMethod(kBiologyAvatar, "set_magicaClothActive", "System.Void", {"System.Boolean"});
+                if (mGetMc && mSetMc) {
+                    const bool curMc = r.Value<bool>(r.Invoke(mGetMc, bio));
+                    if (enableMc2 && !curMc) {
+                        bool on = true;
+                        r.Invoke(mSetMc, bio, {&on});
+                    } else if (!enableMc2 && st.prevEnableMc2 && curMc) {
+                        bool off = false;
+                        r.Invoke(mSetMc, bio, {&off});
+                    }
+                }
+
+                // Experiment 2: Boost MagicaCloth2 blendWeight to 1.0 (override 0.2)
+                if (enableMc2 && (boostWeight || (!boostWeight && st.prevBoostWeight))) {
+                    const float targetW = boostWeight ? 1.0f : 0.2f;
+                    if (auto* fData = r.TryField(kBiologyAvatar, "data", "@ref")) {
+                        if (auto* dataObj = r.Read<rt::Object*>(bio, fData)) {
+                            if (auto* fMc2 = r.TryField(r.ClassOf(dataObj), "magicaCloth2", "@ref")) {
+                                if (auto* mc2 = r.Read<rt::Object*>(dataObj, fMc2)) {
+                                    auto* mCls = r.ClassOf(mc2);
+                                    bool changedAny = false;
+                                    if (auto* fCm = r.TryField(mCls, "clothMap", "@ref")) {
+                                        for (auto* md : HashListItems(r, r.Read<rt::Object*>(mc2, fCm), 64u)) {
+                                            if (!md) continue;
+                                            if (auto* fDw = r.TryField(kMc2Data, "defBlendWeight", "System.Single")) {
+                                                const float curDw = r.Read<float>(md, fDw);
+                                                if (std::fabs(curDw - targetW) > 0.01f) {
+                                                    r.Set<float>(md, fDw, targetW);
+                                                    changedAny = true;
+                                                }
+                                            }
+                                            if (auto* fComp = r.TryField(kMc2Data, "component", kMagicaCloth2)) {
+                                                if (auto* comp = r.Read<rt::Object*>(md, fComp); IsAlive(r, comp)) {
+                                                    if (const auto* mSer = r.TryMethod(kMagicaCloth2, "get_SerializeData", "@ref")) {
+                                                        if (auto* sd = r.Invoke(mSer, comp)) {
+                                                            if (auto* fBw = r.TryField(r.ClassOf(sd), "blendWeight", "System.Single")) {
+                                                                if (std::fabs(r.Read<float>(sd, fBw) - targetW) > 0.01f) {
+                                                                    r.Set<float>(sd, fBw, targetW);
+                                                                    changedAny = true;
+                                                                    if (const auto* mUpd = r.TryMethod(kMagicaCloth2, "SetParameterChange", "System.Void")) {
+                                                                        try { r.Invoke(mUpd, comp); } catch (...) {}
+                                                                    }
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    if (changedAny) {
+                                        if (const auto* mSetBw = r.TryMethod(mCls, "set_blendWeight", "System.Void", {"System.Single"})) {
+                                            float w1 = 1.0f;
+                                            r.Invoke(mSetBw, mc2, {&w1});
+                                        }
+                                        if (const auto* mApp = r.TryMethod(mCls, "ApplyWeights", "System.Void")) {
+                                            r.Invoke(mApp, mc2);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Experiment 3: Force LOD0 instead of Extra LOD
+                if (lod0Val && lodExtraVal && (forceLod0 || (!forceLod0 && st.prevForceLod0))) {
+                    const std::int32_t wantLod = forceLod0 ? *lod0Val : *lodExtraVal;
+                    std::int32_t curLod = -999;
+                    if (auto* fData = r.TryField(kBiologyAvatar, "data", "@ref")) {
+                        if (auto* dataObj = r.Read<rt::Object*>(bio, fData)) {
+                            if (auto* fLod = r.TryField(r.ClassOf(dataObj), "lod", "@ref")) {
+                                if (auto* lodObj = r.Read<rt::Object*>(dataObj, fLod)) {
+                                    if (auto* fTh = r.TryField(r.ClassOf(lodObj), "theoryLodLv", "@enum32")) {
+                                        curLod = r.Read<std::int32_t>(lodObj, fTh);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if (curLod != wantLod) {
+                        if (const auto* mChg = r.TryMethod(kCharActor, "ChangeBiologyAvatarLod", "System.Void",
+                                                           {kLodLv, "System.Boolean"})) {
+                            std::int32_t lodArg = wantLod;
+                            bool lockArg = true;
+                            r.Invoke(mChg, actor, {&lodArg, &lockArg});
+                        }
+                    }
+                }
+            } catch (...) {}
+        }
+        st = {enableMc2, boostWeight, forceLod0};
+    } catch (...) {}
 }
 
 } // namespace skin_unified

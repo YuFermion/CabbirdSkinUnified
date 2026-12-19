@@ -129,6 +129,13 @@ struct Context {
     std::int32_t autoDiagStoryId{};
     std::uint32_t autoDiagDelayTicks{};
 
+    // Live diagnostic test toggles (session-only, not persisted)
+    std::atomic<int> expEnableMc2{0};
+    std::atomic<int> expBoostWeight{0};
+    std::atomic<int> expForceLod0{0};
+    LiveExperimentState expState{};
+    std::uint32_t expTickCounter{};
+
     // Lock-free cached setting flags for ultra-fast detour guards
     std::atomic<bool> flagEnabled{true};
     std::atomic<bool> flagSyncHeroSkins{true};
@@ -1105,6 +1112,23 @@ CabbirdStatusV1 CABBIRD_CALL RunGameTick(void* raw, const CabbirdIl2CppApiV2* ap
         c.engine.Tick(*api, payload.settings, payload.signalPending, payload.forceReapply, hooksAttached,
                       heroHooksAttached, heroHooksDesired, snapshot, warning);
 
+        if (snapshot.storyActive) {
+            const bool wantMc2 = c.expEnableMc2.load(std::memory_order_acquire) != 0;
+            const bool wantBoost = c.expBoostWeight.load(std::memory_order_acquire) != 0;
+            const bool wantLod0 = c.expForceLod0.load(std::memory_order_acquire) != 0;
+            const bool changed = (wantMc2 != c.expState.prevEnableMc2) ||
+                                 (wantBoost != c.expState.prevBoostWeight) ||
+                                 (wantLod0 != c.expState.prevForceLod0);
+            const bool anyOn = wantMc2 || wantBoost || wantLod0;
+            if (changed || (anyOn && (++c.expTickCounter % 15u == 0u))) {
+                rt::Runtime expRt(*api);
+                ApplyLiveDiagExperiments(expRt, c.engine.HeroSkins(), wantMc2, wantBoost, wantLod0, c.expState);
+            }
+        } else {
+            c.expState = {};
+            c.expTickCounter = 0u;
+        }
+
         bool autoDumpNow = false;
         if (snapshot.storyActive && snapshot.totalHeroSkinSwaps > 0u) {
             const std::int32_t tagId = snapshot.storyId != 0 ? snapshot.storyId : -1;
@@ -1213,8 +1237,8 @@ CabbirdStatusV1 CABBIRD_CALL Start(void* raw) noexcept {
         CabbirdWindowSpecV1 spec{sizeof(spec)};
         spec.id = StringView(plugin_metadata::id);
         spec.title = StringView(title);
-        spec.initial_width = 410.0f;
-        spec.initial_height = 510.0f;
+        spec.initial_width = 430.0f;
+        spec.initial_height = 600.0f;
         spec.minimum_width = 330.0f;
         spec.minimum_height = 320.0f;
         spec.default_open = 1;
@@ -1378,6 +1402,31 @@ void CABBIRD_CALL Draw(void* raw, const CabbirdUiServiceV1* ui) noexcept {
                            0.0f, 0.0f) != 0) {
                 c.forceReapplyPending.store(true, std::memory_order_release);
             }
+
+            ui->separator(ui->user);
+            ui->text(ui->user, StringView(c.text.Text("diag.section_tests", "Diagnostics & live tests")));
+            int tMc2 = c.expEnableMc2.load(std::memory_order_acquire);
+            if (ui->checkbox(ui->user,
+                             StringView(c.text.Label("diag.test_mc2", "Test: Enable MagicaCloth2 on swapped skins",
+                                                     "su.exp_mc2")),
+                             &tMc2) != 0) {
+                c.expEnableMc2.store(tMc2 != 0 ? 1 : 0, std::memory_order_release);
+            }
+            int tBoost = c.expBoostWeight.load(std::memory_order_acquire);
+            if (ui->checkbox(ui->user,
+                             StringView(c.text.Label("diag.test_mc2_weight", "Test: Boost cloth physics weight to 1.0",
+                                                     "su.exp_mc2w")),
+                             &tBoost) != 0) {
+                c.expBoostWeight.store(tBoost != 0 ? 1 : 0, std::memory_order_release);
+            }
+            int tLod0 = c.expForceLod0.load(std::memory_order_acquire);
+            if (ui->checkbox(ui->user,
+                             StringView(c.text.Label("diag.test_lod0", "Test: Force LOD0 on swapped skins",
+                                                     "su.exp_lod0")),
+                             &tLod0) != 0) {
+                c.expForceLod0.store(tLod0 != 0 ? 1 : 0, std::memory_order_release);
+            }
+
             if (ui->button(ui->user,
                            StringView(c.text.Label("actions.copy_diag", "Copy story diagnostics", "su.copy_diag")),
                            0.0f, 0.0f) != 0) {
