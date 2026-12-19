@@ -1,0 +1,34 @@
+{
+  "schemaVersion": 2,
+  "id": "io.github.yufermion.skin-unified",
+  "name": "Story Outfit Sync",
+  "description": "Applies your currently equipped protagonist outfit, dyes, stockings, and accessories to story cutscenes.",
+  "author": "YuFermion",
+  "license": "AGPL-3.0-only",
+  "version": "1.0.0",
+  "entry": "plugin.dll",
+  "api": { "major": 1, "minMinor": 0, "maxMinor": 0 },
+  "games": ["ap"],
+  "builds": ["ap-*"],
+  "loadPhase": "game-ready",
+  "services": [
+    { "id": "cabbird.ui", "minVersion": 1 },
+    { "id": "cabbird.window", "minVersion": 1 },
+    { "id": "cabbird.localization", "minVersion": 1, "optional": true },
+    { "id": "cabbird.config", "minVersion": 1, "optional": true },
+    { "id": "cabbird.json", "minVersion": 1, "optional": true },
+    { "id": "cabbird.scheduler", "minVersion": 1, "optional": true },
+    { "id": "cabbird.unity.il2cpp", "minVersion": 2 },
+    { "id": "cabbird.game-lifecycle", "minVersion": 1 },
+    { "id": "cabbird.unity.method-hook", "minVersion": 1, "optional": true }
+  ],
+  "capabilities": [
+    "ui",
+    "ui-window",
+    "configuration",
+    "json",
+    "scheduler",
+    "unity-il2cpp",
+    "interop-hook"
+  ]
+}

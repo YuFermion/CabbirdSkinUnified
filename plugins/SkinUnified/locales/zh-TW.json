@@ -1,0 +1,27 @@
+{
+  "schemaVersion": 1,
+  "locale": "zh-TW",
+  "messages": {
+    "window.title": "劇情服裝同步",
+    "plugin.description": "將目前裝備的主角服裝、染色、襪子與配飾同步套用到劇情演出中",
+    "settings.enabled": "同步目前服裝到劇情主角",
+    "settings.section_parts": "同步部位",
+    "settings.include_accessories": "同步配飾（頭部 / 胸部 / 背部）",
+    "settings.include_stockings": "同步襪子與丹尼爾質感設定",
+    "settings.include_weapon": "同步武器外觀槽位",
+    "settings.section_scope": "作用範圍與觸發",
+    "settings.include_dorm": "同時同步家園宿舍劇情",
+    "settings.use_hook": "啟用即時劇情建立 Hook（推薦）",
+    "actions.reapply": "立即重新套用服裝",
+    "status.section": "執行狀態",
+    "status.waiting_world": "等待進入遊戲世界",
+    "status.equipped_cloth": "目前裝備服裝 ID: {0}",
+    "status.story_idle": "劇情狀態: 閒置（待命中）",
+    "status.story_active": "劇情狀態: 進行中（劇情 #{0}，偵測目標: {1}）",
+    "status.dorm_active": "劇情狀態: 家園劇情進行中（偵測目標: {0}）",
+    "status.story_cloth_part": "劇情目前服裝部件: {0}",
+    "status.sync_count": "累計同步次數: {0}",
+    "status.hook_attached": "觸發方式: 即時 Hook + 影格巡檢兜底",
+    "status.hook_polling": "觸發方式: 影格巡檢模式"
+  }
+}
