@@ -2,7 +2,7 @@
   {
     "Name": "Story Outfit Sync",
     "InternalName": "io.github.yufermion.skin-unified",
-    "Version": "1.1.0",
+    "Version": "1.1.1",
     "Author": "YuFermion",
     "Punchline": "Wear your equipped protagonist outfit and companion hero skins in story cutscenes",
     "Description": "Applies your equipped protagonist outfit and companion hero skins to story cutscenes and quest dialogues.",
@@ -11,8 +11,8 @@
     "Tags": ["story", "outfit", "skin", "cosmetic", "qol"],
     "RepoUrl": "https://github.com/YuFermion/CabbirdSkinUnified",
     "IconUrl": "",
-    "DownloadLinkInstall": "https://github.com/YuFermion/CabbirdSkinUnified/releases/download/v1.1.0/io.github.yufermion.skin-unified-1.1.0.zip",
-    "DownloadLinkUpdate": "https://github.com/YuFermion/CabbirdSkinUnified/releases/download/v1.1.0/io.github.yufermion.skin-unified-1.1.0.zip",
+    "DownloadLinkInstall": "https://github.com/YuFermion/CabbirdSkinUnified/releases/download/v1.1.1/io.github.yufermion.skin-unified-1.1.1.zip",
+    "DownloadLinkUpdate": "https://github.com/YuFermion/CabbirdSkinUnified/releases/download/v1.1.1/io.github.yufermion.skin-unified-1.1.1.zip",
     "AcceptsFeedback": true
   }
 ]

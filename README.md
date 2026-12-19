@@ -6,6 +6,7 @@ Cabbird v1.5.0 第三方插件，面向《蓝色星原：旅谣》(Azur Promilia
 
 1. **主角剧情换装同步**：在剧情演出中，游戏原生为主角创建剧情模型时仅应用了发型、发色、瞳色等捏脸外观，而将服装保留为默认套装。插件会自动读取玩家当前装备的 `AvatarData`（商城/衣柜服装、自定义染色、袜子与丹尼尔设置、头部/胸部/背部配饰），安全同步到剧情主角的 `BiologyAvatar` / `AvatarController` 上，同时保留剧情动画轨（`Animator` / Timeline）、表情 BlendShape 与动态渲染元素。
 2. **其他角色皮肤同步（v1.1.0 新增）**：自动读取 `HeroManager` 中玩家当前已穿戴非默认皮肤（`TDHeroClothing.unitId`）的伙伴角色，并通过 `AssetManager.HasAsset` 校验资源存在性后，在剧情流式加载（`StoryResUnit.Load`）、角色布局加载（`CharacterActor` / `DormProcessCharacterActor`）、路径解析（`StoryRuntimeHelper.GetRealHeroPath` / `StoryResManager.LoadRes`）以及大世界任务/对话角色加载（`NpcData.GetModePath`）时，仅将匹配到该角色默认模型的加载请求安全重定向为其已穿戴的皮肤模型。
+3. **伙伴皮肤剧情骨骼修复与布料物理（v1.1.1 新增）**：通过加载期捕获皮肤原生骨骼静息姿态，并在 `MagicaCloth2.ClothManager.ClothUpdate` 前按哈希仅重置动态头发与布料骨骼，彻底隔离原皮剧情动画轨对异构皮肤发型骨骼的轴向扭曲，同时自动启用 `MagicaCloth2` 布料与头发物理模拟（支持全强度或原生权重切换），完整保留剧情面部表情与肢体动作。
 
 ### 核心特性
 
