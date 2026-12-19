@@ -1,15 +1,26 @@
 #include "outfit_engine.hpp"
 #include "plugin_metadata.hpp"
 #include "settings.hpp"
+#include "story_diagnostics.hpp"
 
 #include <cabbird/sdk/cpp.hpp>
 #include <cabbird/sdk/localization.hpp>
 #include <cabbird/sdk/services/game_lifecycle.h>
 #include <cabbird/sdk/services/unity_method_hook.h>
 
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+
+#include <algorithm>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <initializer_list>
 #include <memory>
 #include <mutex>
@@ -106,6 +117,17 @@ struct Context {
     std::atomic<DWORD> gameThreadId{};
     std::atomic<bool> storySignalPending{};
     std::atomic<bool> forceReapplyPending{};
+    std::atomic<bool> dumpDiagPending{};
+
+    // Diagnostics clipboard/log handoff (Game thread -> UI thread)
+    std::mutex diagReportMutex;
+    std::string pendingClipboardReport;
+    std::atomic<bool> clipboardCopyPending{};
+    std::atomic<std::uint32_t> lastDiagLineCount{};
+    std::atomic<bool> lastDiagClipboardOk{};
+    // Game-thread-only auto-dump state (fires once per story after companion skin swaps settle)
+    std::int32_t autoDiagStoryId{};
+    std::uint32_t autoDiagDelayTicks{};
 
     // Lock-free cached setting flags for ultra-fast detour guards
     std::atomic<bool> flagEnabled{true};
@@ -131,6 +153,58 @@ void LogWarningOnce(Context& c, std::string_view message) noexcept {
         const std::string line = "Story Outfit Sync: " + c.lastWarning;
         c.core->log(c.core->user, CABBIRD_CORE_LOG_LEVEL_V1_WARNING, StringView(line));
     } catch (...) {}
+}
+
+void LogInfoChunks(Context& c, std::string_view report) noexcept {
+    if (report.empty() || !c.core || !c.core->log) return;
+    try {
+        constexpr std::size_t kMaxChunk = 1800u;
+        std::size_t pos = 0u;
+        while (pos < report.size()) {
+            std::size_t end = (pos + kMaxChunk < report.size()) ? (pos + kMaxChunk) : report.size();
+            if (end < report.size()) {
+                const auto nl = report.rfind('\n', end);
+                if (nl != std::string_view::npos && nl > pos) {
+                    end = nl + 1u;
+                }
+            }
+            const auto chunk = report.substr(pos, end - pos);
+            if (!chunk.empty()) {
+                c.core->log(c.core->user, CABBIRD_CORE_LOG_LEVEL_V1_INFO, StringView(chunk));
+            }
+            pos = end;
+        }
+    } catch (...) {}
+}
+
+bool CopyUtf8ToClipboard(std::string_view utf8) noexcept {
+    if (utf8.empty()) return false;
+    try {
+        const int wlen = MultiByteToWideChar(CP_UTF8, 0, utf8.data(), static_cast<int>(utf8.size()), nullptr, 0);
+        if (wlen <= 0) return false;
+        const std::size_t bytes = (static_cast<std::size_t>(wlen) + 1u) * sizeof(wchar_t);
+        HGLOBAL hMem = GlobalAlloc(GMEM_MOVEABLE, bytes);
+        if (!hMem) return false;
+        auto* dst = static_cast<wchar_t*>(GlobalLock(hMem));
+        if (!dst) {
+            GlobalFree(hMem);
+            return false;
+        }
+        MultiByteToWideChar(CP_UTF8, 0, utf8.data(), static_cast<int>(utf8.size()), dst, wlen);
+        dst[wlen] = L'\0';
+        GlobalUnlock(hMem);
+        if (!OpenClipboard(nullptr)) {
+            GlobalFree(hMem);
+            return false;
+        }
+        EmptyClipboard();
+        const bool ok = SetClipboardData(CF_UNICODETEXT, hMem) != nullptr;
+        CloseClipboard();
+        if (!ok) GlobalFree(hMem);
+        return ok;
+    } catch (...) {
+        return false;
+    }
 }
 
 bool MatchesHookMethod(const MethodHookSlot& slot, const CabbirdMethodInfoV1* method) noexcept {
@@ -267,7 +341,29 @@ CabbirdStatusV1 CABBIRD_CALL PrepareResUnitLoad(void* raw, const CabbirdIl2CppAp
         if (fRealPath && !realPath.empty()) {
             r.SetRef(p.unit, fRealPath, newStr);
         }
-        p.context->engine.HeroSkins().RecordSwap(match->heroId, match->skinUnitId, match->skinStem);
+        std::string note;
+        try {
+            int underBp = -1;
+            if (auto* fBp = r.TryField(OutfitEngine::kStoryResEntry, "isUnderBPlus", "System.Boolean")) {
+                underBp = r.Read<bool>(entry, fBp) ? 1 : 0;
+            }
+            note = "bp=" + std::to_string(underBp);
+            if (auto* fOv = r.TryField(OutfitEngine::kStoryResEntry, "overrides", "@value")) {
+                if (auto* ovBox = r.FieldBox(entry, fOv)) {
+                    auto* oc = r.ClassOf(ovBox);
+                    auto cnt = [&](const char* fn) {
+                        auto* f = r.TryField(oc, fn, "@ref");
+                        return f ? diag_detail::CollectionCount(r, r.Read<rt::Object*>(ovBox, f)) : -1;
+                    };
+                    note += ",ov=" + std::to_string(cnt("removedComponents")) + "/" +
+                            std::to_string(cnt("enabledStates")) + "/" + std::to_string(cnt("childStates")) + "/" +
+                            std::to_string(cnt("addedComponents"));
+                }
+            }
+        } catch (...) {}
+        p.context->engine.HeroSkins().RecordSwap(match->heroId, match->skinUnitId, match->skinStem,
+                                                 "StoryResUnit.Load", match->defaultUnitId, probePath, *verified,
+                                                 note);
     } catch (...) {}
     return Ok();
 }
@@ -292,6 +388,7 @@ struct ActorSwapPayload {
     Context* context{};
     rt::Object* actor{};
     const char* actorType{};
+    const char* hookLabel{};
     bool checkIsMainPlayer{};
     bool swappedUnit{};
     bool swappedPath{};
@@ -353,7 +450,12 @@ CabbirdStatusV1 CABBIRD_CALL PrepareActorLoad(void* raw, const CabbirdIl2CppApiV
             p.swappedPath = true;
         }
         if (p.swappedUnit || p.swappedPath) {
-            p.context->engine.HeroSkins().RecordSwap(match->heroId, match->skinUnitId, match->skinStem);
+            const std::string newPathLog = verifiedPath ? *verifiedPath : match->canonicalSkinPath;
+            const std::string note =
+                std::string("u=") + (p.swappedUnit ? "1" : "0") + ",p=" + (p.swappedPath ? "1" : "0");
+            p.context->engine.HeroSkins().RecordSwap(match->heroId, match->skinUnitId, match->skinStem,
+                                                     p.hookLabel ? p.hookLabel : "Actor.Load", origUnitId, origResPath,
+                                                     newPathLog, note);
         }
     } catch (...) {}
     return Ok();
@@ -455,10 +557,11 @@ CabbirdStatusV1 CABBIRD_CALL PrepareCharActorInit(void* raw, const CabbirdIl2Cpp
                 r.SetRef(p.actor, fPath, r.String(match->canonicalSkinPath));
             }
             p.restoreFields = true;
-            if (origUnitId == 0) {
-                p.context->engine.HeroSkins().RecordSwap(match->heroId, match->skinUnitId, match->skinStem);
-            }
         }
+        p.context->engine.HeroSkins().RecordSwap(match->heroId, match->skinUnitId, match->skinStem,
+                                                 "CharacterActor.Init", origUnitId, origResPath,
+                                                 match->canonicalSkinPath,
+                                                 p.restoreFields ? "clearedAssetRef+filled" : "clearedAssetRef");
     } catch (...) {}
     return Ok();
 }
@@ -483,6 +586,7 @@ struct PathRewritePayload {
     Context* context{};
     rt::Object* inputPathObj{};
     rt::Object* replacementPathObj{};
+    const char* hookLabel{};
 };
 
 CabbirdStatusV1 CABBIRD_CALL RewritePathRuntime(void* raw, const CabbirdIl2CppApiV2* api) noexcept {
@@ -507,7 +611,9 @@ CabbirdStatusV1 CABBIRD_CALL RewritePathRuntime(void* raw, const CabbirdIl2CppAp
         auto* newStr = api->il2cpp_string_new_len(verified->data(), static_cast<std::uint32_t>(verified->size()));
         if (newStr) {
             p.replacementPathObj = newStr;
-            p.context->engine.HeroSkins().RecordSwap(match->heroId, match->skinUnitId, match->skinStem);
+            p.context->engine.HeroSkins().RecordSwap(match->heroId, match->skinUnitId, match->skinStem,
+                                                     p.hookLabel ? p.hookLabel : "PathRewrite", match->defaultUnitId,
+                                                     *inputOpt, *verified);
         }
     } catch (...) {}
     return Ok();
@@ -571,7 +677,7 @@ void CABBIRD_CALL CharActorAutoLoadDetour(rt::Object* self, const CabbirdMethodI
         return;
     }
 
-    ActorSwapPayload payload{c, self, OutfitEngine::kCharActor, true, false, false, 0, {}};
+    ActorSwapPayload payload{c, self, OutfitEngine::kCharActor, "CharacterActor.AutoLoad", true, false, false, 0, {}};
     static_cast<void>(c->methodHooks->with_runtime(c->methodHooks->user, lease.lease, PrepareActorLoad, &payload));
     original(self, method);
     if (payload.swappedUnit || payload.swappedPath) {
@@ -626,7 +732,7 @@ rt::Object* CABBIRD_CALL StoryGetRealHeroPathDetour(rt::Object* heroPath, bool i
 
     rt::Object* targetStr = result ? result : heroPath;
     if (!targetStr) return result;
-    PathRewritePayload payload{c, targetStr, nullptr};
+    PathRewritePayload payload{c, targetStr, nullptr, "StoryRuntimeHelper.GetRealHeroPath"};
     if (Succeeded(c->methodHooks->with_runtime(c->methodHooks->user, lease.lease, RewritePathRuntime, &payload)) &&
         payload.replacementPathObj) {
         if (changed) *changed = true;
@@ -651,7 +757,7 @@ rt::Object* CABBIRD_CALL StoryResMgrLoadResDetour(rt::Object* path, rt::Object**
         return original(path, goRef, parent, method);
     }
 
-    PathRewritePayload payload{c, path, nullptr};
+    PathRewritePayload payload{c, path, nullptr, "StoryResManager.LoadRes"};
     static_cast<void>(c->methodHooks->with_runtime(c->methodHooks->user, lease.lease, RewritePathRuntime, &payload));
     return original(payload.replacementPathObj ? payload.replacementPathObj : path, goRef, parent, method);
 }
@@ -675,7 +781,7 @@ void CABBIRD_CALL DormCharActorInitDetour(rt::Object* self, const CabbirdMethodI
         return;
     }
 
-    ActorSwapPayload payload{c, self, OutfitEngine::kDormCharActor, false, false, false, 0, {}};
+    ActorSwapPayload payload{c, self, OutfitEngine::kDormCharActor, "DormCharActor.Init", false, false, false, 0, {}};
     static_cast<void>(c->methodHooks->with_runtime(c->methodHooks->user, lease.lease, PrepareActorLoad, &payload));
     original(self, method);
     if (payload.swappedUnit || payload.swappedPath) {
@@ -703,7 +809,7 @@ rt::Object* CABBIRD_CALL DormGetRealHeroPathDetour(rt::Object* heroPath, bool is
 
     rt::Object* targetStr = result ? result : heroPath;
     if (!targetStr) return result;
-    PathRewritePayload payload{c, targetStr, nullptr};
+    PathRewritePayload payload{c, targetStr, nullptr, "DormRuntimeHelper.GetRealHeroPath"};
     if (Succeeded(c->methodHooks->with_runtime(c->methodHooks->user, lease.lease, RewritePathRuntime, &payload)) &&
         payload.replacementPathObj) {
         if (changed) *changed = true;
@@ -729,7 +835,7 @@ rt::Object* CABBIRD_CALL DormResMgrLoadResDetour(rt::Object* path, rt::Object** 
         return original(path, goRef, parent, method);
     }
 
-    PathRewritePayload payload{c, path, nullptr};
+    PathRewritePayload payload{c, path, nullptr, "DormResManager.LoadRes"};
     static_cast<void>(c->methodHooks->with_runtime(c->methodHooks->user, lease.lease, RewritePathRuntime, &payload));
     return original(payload.replacementPathObj ? payload.replacementPathObj : path, goRef, parent, method);
 }
@@ -751,7 +857,7 @@ rt::Object* CABBIRD_CALL NpcDataGetModePathDetour(rt::Object* self, const Cabbir
         return result;
     }
 
-    PathRewritePayload payload{c, result, nullptr};
+    PathRewritePayload payload{c, result, nullptr, "NpcData.GetModePath"};
     if (Succeeded(c->methodHooks->with_runtime(c->methodHooks->user, lease.lease, RewritePathRuntime, &payload)) &&
         payload.replacementPathObj) {
         return payload.replacementPathObj;
@@ -976,6 +1082,7 @@ struct TickPayload {
     Settings settings{};
     bool signalPending{};
     bool forceReapply{};
+    bool dumpDiag{};
 };
 
 CabbirdStatusV1 CABBIRD_CALL RunGameTick(void* raw, const CabbirdIl2CppApiV2* api) noexcept {
@@ -997,6 +1104,38 @@ CabbirdStatusV1 CABBIRD_CALL RunGameTick(void* raw, const CabbirdIl2CppApiV2* ap
         std::string warning;
         c.engine.Tick(*api, payload.settings, payload.signalPending, payload.forceReapply, hooksAttached,
                       heroHooksAttached, heroHooksDesired, snapshot, warning);
+
+        bool autoDumpNow = false;
+        if (snapshot.storyActive && snapshot.totalHeroSkinSwaps > 0u) {
+            const std::int32_t tagId = snapshot.storyId != 0 ? snapshot.storyId : -1;
+            if (tagId != c.autoDiagStoryId) {
+                ++c.autoDiagDelayTicks;
+                if (c.autoDiagDelayTicks >= 120u) {
+                    c.autoDiagStoryId = tagId;
+                    c.autoDiagDelayTicks = 0u;
+                    autoDumpNow = true;
+                }
+            }
+        } else if (!snapshot.storyActive) {
+            c.autoDiagStoryId = 0;
+            c.autoDiagDelayTicks = 0u;
+        }
+
+        if (payload.dumpDiag || autoDumpNow) {
+            rt::Runtime diagRt(*api);
+            std::string report = BuildStoryDiagnosticsReport(diagRt, c.engine.HeroSkins(), plugin_metadata::version);
+            LogInfoChunks(c, report);
+            if (payload.dumpDiag) {
+                const auto lines = static_cast<std::uint32_t>(std::count(report.begin(), report.end(), '\n'));
+                {
+                    std::scoped_lock lock(c.diagReportMutex);
+                    c.pendingClipboardReport = std::move(report);
+                }
+                c.lastDiagLineCount.store(lines > 0u ? lines : 1u, std::memory_order_release);
+                c.clipboardCopyPending.store(true, std::memory_order_release);
+            }
+        }
+
         {
             std::scoped_lock lock(c.statusMutex);
             c.status = std::move(snapshot);
@@ -1075,7 +1214,7 @@ CabbirdStatusV1 CABBIRD_CALL Start(void* raw) noexcept {
         spec.id = StringView(plugin_metadata::id);
         spec.title = StringView(title);
         spec.initial_width = 410.0f;
-        spec.initial_height = 460.0f;
+        spec.initial_height = 510.0f;
         spec.minimum_width = 330.0f;
         spec.minimum_height = 320.0f;
         spec.default_open = 1;
@@ -1149,6 +1288,7 @@ void CABBIRD_CALL Update(void* raw, double) noexcept {
         payload.settings = settings;
         payload.signalPending = c.storySignalPending.exchange(false, std::memory_order_acq_rel);
         payload.forceReapply = c.forceReapplyPending.exchange(false, std::memory_order_acq_rel);
+        payload.dumpDiag = c.dumpDiagPending.exchange(false, std::memory_order_acq_rel);
 
         static_cast<void>(c.il2cpp->with_runtime_v2(c.il2cpp->user, RunGameTick, &payload));
     } catch (...) {}
@@ -1157,6 +1297,16 @@ void CABBIRD_CALL Update(void* raw, double) noexcept {
 void CABBIRD_CALL Draw(void* raw, const CabbirdUiServiceV1* ui) noexcept {
     try {
         auto& c = *static_cast<Context*>(raw);
+        if (c.clipboardCopyPending.exchange(false, std::memory_order_acq_rel)) {
+            std::string report;
+            {
+                std::scoped_lock lock(c.diagReportMutex);
+                report = std::move(c.pendingClipboardReport);
+            }
+            const bool ok = CopyUtf8ToClipboard(report);
+            c.lastDiagClipboardOk.store(ok, std::memory_order_release);
+        }
+
         if (!ui || !HAS_UI_FIELD(ui, text) || !HAS_UI_FIELD(ui, checkbox) || !HAS_UI_FIELD(ui, button) ||
             !HAS_UI_FIELD(ui, separator) || c.window.id == 0u) {
             return;
@@ -1227,6 +1377,25 @@ void CABBIRD_CALL Draw(void* raw, const CabbirdUiServiceV1* ui) noexcept {
             if (ui->button(ui->user, StringView(c.text.Label("actions.reapply", "Re-apply outfits now", "su.reapply")),
                            0.0f, 0.0f) != 0) {
                 c.forceReapplyPending.store(true, std::memory_order_release);
+            }
+            if (ui->button(ui->user,
+                           StringView(c.text.Label("actions.copy_diag", "Copy story diagnostics", "su.copy_diag")),
+                           0.0f, 0.0f) != 0) {
+                c.dumpDiagPending.store(true, std::memory_order_release);
+            }
+            const auto diagLines = c.lastDiagLineCount.load(std::memory_order_acquire);
+            if (diagLines > 0u) {
+                const auto linesStr = std::to_string(diagLines);
+                const std::string_view diagArgs[]{linesStr};
+                if (c.lastDiagClipboardOk.load(std::memory_order_acquire)) {
+                    ui->text(ui->user,
+                             StringView(c.text.Format("status.diag_copied",
+                                                      "Diagnostics copied to clipboard & log ({0} lines)", diagArgs)));
+                } else {
+                    ui->text(ui->user,
+                             StringView(c.text.Format("status.diag_logged",
+                                                      "Diagnostics written to Cabbird log ({0} lines)", diagArgs)));
+                }
             }
 
             Sanitize(c.settings);

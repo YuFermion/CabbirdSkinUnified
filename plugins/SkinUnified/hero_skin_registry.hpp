@@ -6,8 +6,10 @@
 #include <atomic>
 #include <cctype>
 #include <cstdint>
+#include <deque>
 #include <mutex>
 #include <optional>
+#include <sstream>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -24,9 +26,23 @@ struct HeroSkinOverride {
     std::string primarySkinPath;
     std::string primarySkinStem;
     bool skinAssetVerified{};
+    // Raw paths collected from GameUtil / TDUnit for diagnostics.
+    std::vector<std::string> defaultPaths;
+    std::vector<std::string> skinPaths;
     // Paired default -> skin paths from TDUnit.model[] / GetModelPath / GetAvatarModelPathByUnitId.
     std::vector<std::pair<std::string, std::string>> pathPairs;
     std::vector<std::string> defaultStemsLower;
+};
+
+struct HookTraceEntry {
+    std::uint32_t seq{};
+    std::string hook;
+    std::int32_t heroId{};
+    std::int32_t defaultUnitId{};
+    std::int32_t skinUnitId{};
+    std::string origPath;
+    std::string newPath;
+    std::string note;
 };
 
 struct HeroSkinMatch {
@@ -75,8 +91,10 @@ public:
         return lastSwapSummary_;
     }
 
-    void RecordSwap(std::int32_t heroId, std::int32_t skinUnitId, std::string_view stem) noexcept {
-        totalSwaps_.fetch_add(1u, std::memory_order_relaxed);
+    void RecordSwap(std::int32_t heroId, std::int32_t skinUnitId, std::string_view stem,
+                    std::string_view hook = {}, std::int32_t defaultUnitId = 0, std::string_view origPath = {},
+                    std::string_view newPath = {}, std::string_view note = {}) noexcept {
+        const auto seq = totalSwaps_.fetch_add(1u, std::memory_order_relaxed) + 1u;
         try {
             std::scoped_lock lock(diagMutex_);
             if (!stem.empty()) {
@@ -84,7 +102,42 @@ public:
             } else {
                 lastSwapSummary_ = "hero " + std::to_string(heroId) + " -> unit " + std::to_string(skinUnitId);
             }
+            if (!hook.empty()) {
+                if (hookTrace_.size() >= 48u) hookTrace_.pop_front();
+                hookTrace_.push_back(HookTraceEntry{seq, std::string(hook), heroId, defaultUnitId, skinUnitId,
+                                                    std::string(origPath), std::string(newPath), std::string(note)});
+            }
         } catch (...) {}
+    }
+
+    [[nodiscard]] std::string FormatRegistryDiagnostics() const {
+        std::ostringstream out;
+        {
+            std::scoped_lock lock(tableMutex_);
+            out << "[HeroSkinRegistry] overrides=" << overrides_.size() << " totalSwaps=" << TotalSwaps() << "\n";
+            for (const auto& ov : overrides_) {
+                out << "  hero=" << ov.heroId << " cloth=" << ov.clothingId << " unit=" << ov.defaultUnitId << "->"
+                    << ov.skinUnitId << " verified=" << (ov.skinAssetVerified ? 1 : 0) << " primary=\""
+                    << ov.primarySkinPath << "\"\n";
+                out << "    defaultPaths(" << ov.defaultPaths.size() << "):";
+                for (const auto& p : ov.defaultPaths) out << " \"" << p << "\"";
+                out << "\n";
+                out << "    skinPaths(" << ov.skinPaths.size() << "):";
+                for (const auto& p : ov.skinPaths) out << " \"" << p << "\"";
+                out << "\n";
+            }
+        }
+        {
+            std::scoped_lock lock(diagMutex_);
+            out << "[HookTrace] count=" << hookTrace_.size() << "\n";
+            for (const auto& e : hookTrace_) {
+                out << "  #" << e.seq << " hook=" << e.hook << " hero=" << e.heroId << " unit=" << e.defaultUnitId
+                    << "->" << e.skinUnitId << " orig=\"" << e.origPath << "\" -> new=\"" << e.newPath << "\"";
+                if (!e.note.empty()) out << " note=\"" << e.note << "\"";
+                out << "\n";
+            }
+        }
+        return out.str();
     }
 
     void Clear() noexcept {
@@ -101,6 +154,7 @@ public:
         {
             std::scoped_lock lock(diagMutex_);
             lastSwapSummary_.clear();
+            hookTrace_.clear();
         }
     }
 
@@ -288,6 +342,8 @@ public:
                     ov.primarySkinPath = primarySkinPath;
                     ov.primarySkinStem = primarySkinStem;
                     ov.skinAssetVerified = skinVerified;
+                    ov.defaultPaths = defaultPaths;
+                    ov.skinPaths = skinPaths;
 
                     for (std::size_t i = 0; i < defaultPaths.size(); ++i) {
                         const auto& dp = defaultPaths[i];
@@ -763,6 +819,7 @@ private:
 
     mutable std::mutex diagMutex_;
     std::string lastSwapSummary_;
+    std::deque<HookTraceEntry> hookTrace_;
 };
 
 } // namespace skin_unified

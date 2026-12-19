@@ -5,7 +5,7 @@
   "description": "Applies your equipped protagonist outfit and companion hero skins to story cutscenes and quest dialogues.",
   "author": "YuFermion",
   "license": "AGPL-3.0-only",
-  "version": "1.1.0",
+  "version": "1.1.1-diag.1",
   "entry": "plugin.dll",
   "api": { "major": 1, "minMinor": 0, "maxMinor": 0 },
   "games": ["ap"],
